@@ -26,11 +26,5 @@ The app has no content of its own. The developer collects no data (see https://g
 
 Contact for questions during review: see the contact details of this submission.
 
-UPDATE 1.4.1
-Minor update: performance and stability improvements. Same architecture, permissions and behaviour as the approved version; no new data collection; still fully compatible with the latest ALVR.
-
-UPDATE 1.5.5
-No change to the app: it is built from the same source as the approved version 1.5 (a new build number only). The version number now follows the Windows streamer's, and the App Store page has a new screenshot and a promotional text. Same architecture, permissions and behaviour; no new data collection.
-
 UPDATE 2.0.0
-No change to the app: it is built from the same source as the approved version 1.5.5 (a new build number and version number only, to match the 2.0 Windows streamer). The App Store page has one more screenshot (the Windows streamer window). Same architecture, permissions and behaviour; no new data collection.
+Bug fixes, from user feedback, in the background audio feature described above (keeping the user's stream alive for up to 30 minutes while the headset is off): the app now keeps its audio session producing output (silence) during that time, so a stream is no longer lost when the game is quiet. Same architecture, permissions and behaviour; no new data collection. The version number now follows the 2.0 Windows streamer, and the App Store page has one more screenshot.
