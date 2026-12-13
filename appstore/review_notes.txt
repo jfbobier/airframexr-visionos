@@ -24,7 +24,5 @@ com.apple.developer.low-latency-streaming is used because the app is a PC game s
 CONTENT / PRIVACY
 The app has no content of its own. The developer collects no data (see https://github.com/jfbobier/AirFrameXR/blob/main/PRIVACY.md). Encryption: only what the operating system provides; no encryption library is bundled.
 
-Contact for questions during review: see the contact details of this submission.
-
 UPDATE 2.0.0
-Bug fixes, from user feedback, in the background audio feature described above (keeping the user's stream alive for up to 30 minutes while the headset is off): the app now keeps its audio session producing output (silence) during that time, so a stream is no longer lost when the game is quiet. Same architecture, permissions and behaviour; no new data collection. The version number now follows the 2.0 Windows streamer, and the App Store page has one more screenshot.
+Bug fix, from user feedback, in the background audio feature above: the app keeps its audio session producing output (silence) while the headset is off, so a stream is no longer lost when the game is quiet. Version number now matches the 2.0 Windows streamer. Same permissions and behaviour; no new data collection.
