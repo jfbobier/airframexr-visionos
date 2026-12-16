@@ -26,3 +26,6 @@ The app has no content of its own. The developer collects no data (see https://g
 
 UPDATE 2.0.0
 Bug fix, from user feedback, in the background audio feature above: the app keeps its audio session producing output (silence) while the headset is off, so a stream is no longer lost when the game is quiet. Version number now matches the 2.0 Windows streamer. Same permissions and behaviour; no new data collection.
+
+UPDATE 2.0.4
+Bug fixes, from user feedback, in the background audio / headset-off behaviour: the app no longer exits when the connection ends while the headset is off, and reconnects when the headset is back. Same permissions and behaviour; no new data collection.

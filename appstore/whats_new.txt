@@ -1,3 +1,4 @@
-- Fixed bugs in the "Stream audio when headset removed" option (thanks to your feedback): the stream now stays alive more reliably while the headset is off.
-- Version number now matches the AirFrameXR 2.0 streamer for Windows.
-- New App Store screenshot of the streamer.
+Minor bug fixes, thanks to your feedback:
+- With the headset off or asleep, the app no longer closes after a couple of seconds: the stream comes back when you put the headset on again.
+- The connection is no longer dropped during a long headset-off period while the PC keeps sending video.
+- Reconnecting after the headset comes back is more reliable.
