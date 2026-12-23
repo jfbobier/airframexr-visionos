@@ -13,6 +13,12 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 SWIFTC="${SWIFTC:-$(command -v swiftc-linux || command -v swiftc)}"
+# Fail early if the Linux model drifts from the renderer again.
+poll=$(grep -Eo 'pollFrameForDisplay\(timeout: [0-9.]+\)' "$REPO/ALVRClient/Renderer.swift")
+if [[ -z "$poll" ]] || ! grep -Fq "$poll" "$HERE/Harness/DisplaySim.swift"; then
+    echo "DisplaySim must use the same poll timeout as Renderer.swift" >&2
+    exit 1
+fi
 OUT="$HERE/build"
 SAN=()
 SUFFIX=""
