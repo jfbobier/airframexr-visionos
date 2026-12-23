@@ -11,28 +11,24 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      toolchain:
-        type: choice
-        description: SDK 26 builds skip the visionOS 27 Home button query
-        options:
-          - xcode-27
-          - xcode-26
-          - xcode-26-intel
-        default: xcode-27
+      sdk26:
+        type: boolean
+        description: Use the older SDK without the visionOS 27 Home button query
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}-${{ inputs.toolchain || 'xcode-27' }}
+  group: build-${{ github.ref }}-${{ inputs.sdk26 || false }}
   cancel-in-progress: true
 
 jobs:
   build:
     name: Unsigned visionOS apps
-    runs-on: ${{ inputs.toolchain == 'xcode-26-intel' && 'macos-26-intel' || inputs.toolchain == 'xcode-26' && 'macos-26' || 'xcode-27' }}
+    runs-on: ${{ inputs.sdk26 && 'macos-26' || 'xcode-27' }}
     env:
-      APP_CONDITIONS: ${{ startsWith(inputs.toolchain, 'xcode-26') && 'IS_ALVR_APPSTORE XCODE_BETA_16 XCODE_BETA_26' || 'IS_ALVR_APPSTORE XCODE_BETA_16 XCODE_BETA_26 XCODE_BETA_27' }}
+      APP_CONDITIONS: ${{ inputs.sdk26 && 'IS_ALVR_APPSTORE XCODE_BETA_16 XCODE_BETA_26' || 'IS_ALVR_APPSTORE XCODE_BETA_16 XCODE_BETA_26 XCODE_BETA_27' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -57,8 +53,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ALVR/target
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ALVR/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
+          key: cargo-${{ runner.os }}-${{ hashFiles('ALVR/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
 
       - name: Build client core and xcframework
         run: |
