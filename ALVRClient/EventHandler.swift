@@ -1247,7 +1247,12 @@ enum PictureKind: UInt8 {
     // Called only when the decoder would already discard a picture.
     // A resend might be the first time that picture reached this headset.
     static func overflowIndex(_ a: PictureKind, _ b: PictureKind, _ c: PictureKind) -> Int {
-        a == .real && b == .generated && c == .real ? 1 : 0
+        #if AIRFRAMEXR_ENDPOINT_TEST
+        return a == .real && b == .generated && c == .real ? 1 : 0
+        #else
+        // The unrestricted preference added first hitches in held-out replays.
+        return 0
+        #endif
     }
 }
 

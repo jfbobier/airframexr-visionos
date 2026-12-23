@@ -435,7 +435,11 @@ if args.dropFirst().first == "policy" {
                                           timestamp: ts, viewParamsValid: false, viewParams: []))
             precondition(eh.queueOverflowDrops == start + (i == 2 ? 1 : 0))
         }
+        #if AIRFRAMEXR_ENDPOINT_TEST
         let keepFirst = [a, b, c] == [.real, .generated, .real]
+        #else
+        let keepFirst = false
+        #endif
         precondition(eh.frameQueue.map(\.timestamp) == (keepFirst ? [1, 3] : [2, 3]))
         precondition(eh.frameQueue.allSatisfy { $0.imageBuffer.timestamp == $0.timestamp })
     }}}

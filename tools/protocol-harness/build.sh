@@ -17,6 +17,10 @@ OUT="$HERE/build"
 SAN=()
 SUFFIX=""
 if [[ "${1:-}" == "--tsan" ]]; then SAN=(-sanitize=thread); SUFFIX="_tsan"; fi
+if [[ "${AIRFRAMEXR_ENDPOINT_TEST:-0}" == 1 ]]; then
+    SAN+=(-D AIRFRAMEXR_ENDPOINT_TEST -D AIRFRAMEXR_TELEMETRY)
+    SUFFIX="${SUFFIX}_endpoints"
+fi
 MOD="$OUT/modules$SUFFIX"
 mkdir -p "$MOD"
 

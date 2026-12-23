@@ -82,6 +82,23 @@ jobs:
           name: visionOS-unsigned
           path: visionOS-unsigned.zip
 
+      - name: Build unsigned endpoint experiment
+        run: |
+          set -o pipefail
+          xcodebuild -project ALVRClient.xcodeproj -scheme ALVRClient -configuration Release \
+            -destination 'generic/platform=visionOS' -derivedDataPath build/DerivedData \
+            'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) AIRFRAMEXR_TELEMETRY AIRFRAMEXR_ENDPOINT_TEST' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee -a xcodebuild.log
+          app=$(find build/DerivedData/Build/Products/Release-xros -maxdepth 1 -name '*.app' -print -quit)
+          test -n "$app"
+          ditto -c -k --keepParent "$app" visionOS-endpoints-unsigned.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: visionOS-endpoints-unsigned
+          path: visionOS-endpoints-unsigned.zip
+
       - name: Upload build log
         if: failure()
         uses: actions/upload-artifact@v7
