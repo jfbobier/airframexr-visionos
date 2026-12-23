@@ -1,0 +1,296 @@
+AirFrameXR negotiates picture kinds in v20 JSON and carries the IDR bit and picture kind to the matching VideoToolbox callback. Rebuild the C header and core together.
+
+diff --git a/alvr/client_core/src/c_api.rs b/alvr/client_core/src/c_api.rs
+index ee3b017..ac897e9 100644
+--- a/alvr/client_core/src/c_api.rs
++++ b/alvr/client_core/src/c_api.rs
+@@ -94,6 +94,7 @@ pub struct AlvrVideoFrameData {
+     timestamp_ns: u64,
+     buffer_ptr: *const u8,
+     buffer_size: u64,
++    picture_kind: u8,
+ }
+ 
+ #[repr(C)]
+@@ -734,7 +735,7 @@ pub extern "C" fn alvr_set_decoder_input_callback(
+     let callback_context = CallbackContext(callback_context);
+ 
+     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
+-        context.set_decoder_input_callback(Box::new(move |timestamp, buffer| {
++        context.set_decoder_input_callback(Box::new(move |timestamp, buffer, kind| {
+             // Make sure to capture the struct itself instead of just the pointer to make the
+             // borrow checker happy
+             let callback_context = &callback_context;
+@@ -744,6 +745,7 @@ pub extern "C" fn alvr_set_decoder_input_callback(
+                 timestamp_ns: timestamp.as_nanos() as u64,
+                 buffer_ptr: buffer.as_ptr(),
+                 buffer_size: buffer.len() as u64,
++                picture_kind: kind as u8,
+             })
+         }));
+     }
+@@ -1119,7 +1121,7 @@ pub extern "C" fn alvr_create_decoder(config: AlvrDecoderConfig) {
+     *DECODER_SOURCE.lock() = Some(source);
+ 
+     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
+-        context.set_decoder_input_callback(Box::new(move |timestamp, buffer| {
++        context.set_decoder_input_callback(Box::new(move |timestamp, buffer, _kind| {
+             sink.push_nal(timestamp, buffer)
+         }));
+     }
+diff --git a/alvr/client_core/src/connection.rs b/alvr/client_core/src/connection.rs
+index a19d5a6..0c9691e 100644
+--- a/alvr/client_core/src/connection.rs
++++ b/alvr/client_core/src/connection.rs
+@@ -16,7 +16,7 @@ use alvr_common::{
+ };
+ use alvr_packets::{
+     ClientConnectionResult, ClientControlPacket, ClientStatistics, Haptics, RealTimeConfig,
+-    ServerControlPacket, StreamConfigPacket, Tracking, VideoPacketHeader,
++    ServerControlPacket, StreamConfigPacket, Tracking,
+     VideoStreamingCapabilities, AUDIO, HAPTICS, STATISTICS, TRACKING, VIDEO,
+ };
+ use alvr_session::{settings_schema::Switch, SocketProtocol};
+@@ -63,7 +63,7 @@ const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
+ 
+ const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
+ 
+-pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
++pub type DecoderCallback = dyn FnMut(Duration, &[u8], alvr_packets::picture::PictureKind) -> bool + Send;
+ 
+ #[derive(Default)]
+ pub struct ConnectionContext {
+@@ -200,6 +200,7 @@ fn connection_pipeline(
+             server_ip,
+             streaming_capabilities: Some(
+                 alvr_packets::encode_video_streaming_capabilities(&VideoStreamingCapabilities {
++                    airframexr_picture_kind: Some(alvr_packets::picture::VERSION),
+                     default_view_resolution: capabilities.default_view_resolution,
+                     supported_refresh_rates: capabilities.refresh_rates,
+                     microphone_sample_rate,
+@@ -230,6 +231,8 @@ fn connection_pipeline(
+ 
+     let settings = stream_config.settings;
+     let negotiated_config = stream_config.negotiated_config;
++    let picture_kind_v1 =
++        negotiated_config.airframexr_picture_kind == Some(alvr_packets::picture::VERSION);
+ 
+     *ctx.velocities_multiplier.write() = settings.extra.velocities_multiplier;
+     *ctx.max_prediction.write() = Duration::from_millis(settings.headset.max_prediction_ms);
+@@ -305,7 +308,7 @@ fn connection_pipeline(
+     info!("Connected to server");
+ 
+     let mut video_receiver =
+-        stream_socket.subscribe_to_stream::<VideoPacketHeader>(VIDEO, MAX_UNREAD_PACKETS);
++        stream_socket.subscribe_to_stream::<alvr_packets::picture::WireHeader>(VIDEO, MAX_UNREAD_PACKETS);
+     let mut game_audio_receiver = stream_socket.subscribe_to_stream(AUDIO, MAX_UNREAD_PACKETS);
+     let tracking_sender = stream_socket.request_stream(TRACKING);
+     let mut haptics_receiver =
+@@ -325,6 +328,10 @@ fn connection_pipeline(
+                 let Ok((header, nal)) = data.get() else {
+                     return;
+                 };
++                let Some((header, picture_kind)) = header.decode(picture_kind_v1) else {
++                    // Treat malformed framing as a stream error, just like an invalid legacy bool.
++                    return;
++                };
+ 
+                 if let Some(stats) = &mut *ctx.statistics_manager.lock() {
+                     stats.report_video_packet_received(header.timestamp);
+@@ -345,7 +352,7 @@ fn connection_pipeline(
+                         .decoder_callback
+                         .lock()
+                         .as_mut()
+-                        .is_some_and(|callback| callback(header.timestamp, nal));
++                        .is_some_and(|callback| callback(header.timestamp, nal, picture_kind));
+ 
+                     if !submitted {
+                         stream_corrupted = true;
+diff --git a/alvr/client_openxr/src/stream.rs b/alvr/client_openxr/src/stream.rs
+index ca32945..6667381 100644
+--- a/alvr/client_openxr/src/stream.rs
++++ b/alvr/client_openxr/src/stream.rs
+@@ -324,7 +324,7 @@ impl StreamContext {
+             self.decoder = Some((config, source));
+ 
+             self.core_context.set_decoder_input_callback(Box::new(
+-                move |timestamp, buffer| -> bool { sink.push_nal(timestamp, buffer) },
++                move |timestamp, buffer, _| -> bool { sink.push_nal(timestamp, buffer) },
+             ));
+         }
+     }
+diff --git a/alvr/packets/src/lib.rs b/alvr/packets/src/lib.rs
+index 995888e..2765412 100644
+--- a/alvr/packets/src/lib.rs
++++ b/alvr/packets/src/lib.rs
+@@ -1,3 +1,5 @@
++pub mod picture;
++
+ use alvr_common::{
+     anyhow::Result,
+     glam::{UVec2, Vec2},
+@@ -34,6 +36,8 @@ pub struct VideoStreamingCapabilitiesLegacy {
+ // Note: not a network packet
+ #[derive(Serialize, Deserialize, Clone)]
+ pub struct VideoStreamingCapabilities {
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub airframexr_picture_kind: Option<u8>,
+     pub default_view_resolution: UVec2,
+     pub supported_refresh_rates: Vec<f32>, // todo rename
+     pub microphone_sample_rate: u32,
+@@ -91,6 +95,7 @@ pub fn decode_video_streaming_capabilities(
+         json::from_str::<json::Value>(&String::from_utf8(json_bytes)?).unwrap_or(json::Value::Null);
+ 
+     Ok(VideoStreamingCapabilities {
++        airframexr_picture_kind: picture::version(&caps_json),
+         default_view_resolution: legacy.default_view_resolution,
+         supported_refresh_rates,
+         microphone_sample_rate: legacy.microphone_sample_rate,
+@@ -124,6 +129,8 @@ pub enum ClientConnectionResult {
+ // Note: not a network packet
+ #[derive(Serialize, Deserialize, Clone)]
+ pub struct NegotiatedStreamingConfig {
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub airframexr_picture_kind: Option<u8>,
+     pub view_resolution: UVec2,
+     pub refresh_rate_hint: f32,
+     pub game_audio_sample_rate: u32,
+@@ -186,6 +193,7 @@ pub fn decode_stream_config(packet: &StreamConfigPacket) -> Result<StreamConfig>
+         server_version: session_config.server_version,
+         settings,
+         negotiated_config: NegotiatedStreamingConfig {
++            airframexr_picture_kind: picture::version(&negotiated_json),
+             view_resolution,
+             refresh_rate_hint,
+             game_audio_sample_rate,
+diff --git a/alvr/packets/src/picture.rs b/alvr/packets/src/picture.rs
+new file mode 100644
+index 0000000..4d21675
+--- /dev/null
++++ b/alvr/packets/src/picture.rs
+@@ -0,0 +1,113 @@
++//! Optional AirFrameXR v1 metadata. The connection negotiates it in JSON.
++//! Only the socket uses the raw byte. Legacy ALVR sees its original boolean.
++use super::{Duration, VideoPacketHeader};
++use serde::{Deserialize, Serialize};
++
++pub const VERSION: u8 = 1;
++
++pub(crate) fn version(v: &serde_json::Value) -> Option<u8> {
++    (v["airframexr_picture_kind"].as_u64() == Some(u64::from(VERSION))).then_some(VERSION)
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++#[repr(u8)]
++pub enum PictureKind {
++    #[default]
++    Unknown = 0,
++    Real = 1,
++    Generated = 2,
++    Resend = 3,
++}
++
++#[derive(Serialize, Deserialize)]
++pub struct WireHeader {
++    timestamp: Duration,
++    flags: u8,
++}
++
++impl WireHeader {
++    pub fn encode(header: VideoPacketHeader, kind: PictureKind, enabled: bool) -> Self {
++        Self {
++            timestamp: header.timestamp,
++            flags: u8::from(header.is_idr) | if enabled { (kind as u8) << 1 } else { 0 },
++        }
++    }
++
++    pub fn decode(self, enabled: bool) -> Option<(VideoPacketHeader, PictureKind)> {
++        if self.flags > if enabled { 7 } else { 1 } {
++            return None;
++        }
++        let kind = match self.flags >> 1 {
++            1 => PictureKind::Real,
++            2 => PictureKind::Generated,
++            3 => PictureKind::Resend,
++            _ => PictureKind::Unknown,
++        };
++        Some((
++            VideoPacketHeader {
++                timestamp: self.timestamp,
++                is_idr: self.flags & 1 != 0,
++            },
++            kind,
++        ))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_exact_v1_is_supported() {
++        for v in ["null", "0", "2", "true", "257", "1.5", "\"1\""] {
++            let value = serde_json::from_str::<serde_json::Value>(v).unwrap();
++            assert_eq!(
++                version(&serde_json::json!({"airframexr_picture_kind":value})),
++                None
++            );
++        }
++        assert_eq!(version(&serde_json::json!({})), None);
++        assert_eq!(
++            version(&serde_json::json!({"airframexr_picture_kind":1})),
++            Some(VERSION)
++        );
++    }
++
++    #[test]
++    fn same_payload_boundary_and_legacy_bytes() {
++        use PictureKind::*;
++        for kind in [Unknown, Real, Generated, Resend] {
++            for is_idr in [false, true] {
++                let timestamp = Duration::new(731, 999_999_999);
++                let old = || VideoPacketHeader { timestamp, is_idr };
++                for enabled in [true, false] {
++                    let bytes =
++                        bincode::serialize(&WireHeader::encode(old(), kind, enabled)).unwrap();
++                    assert_eq!(bytes.len(), 13);
++                    if !enabled {
++                        assert_eq!(bytes, bincode::serialize(&old()).unwrap());
++                        assert_eq!(
++                            bincode::deserialize::<VideoPacketHeader>(&bytes)
++                                .unwrap()
++                                .is_idr,
++                            is_idr
++                        );
++                    }
++                    let wire = || bincode::deserialize::<WireHeader>(&bytes).unwrap();
++                    let (h, got) = wire().decode(enabled).unwrap();
++                    assert_eq!((h.timestamp, h.is_idr), (timestamp, is_idr));
++                    assert_eq!(got, if enabled { kind } else { Unknown });
++                    assert_eq!(wire().decode(false).is_some(), !enabled || kind == Unknown);
++                }
++            }
++        }
++        for flags in 8..=255 {
++            assert!(WireHeader {
++                timestamp: Duration::ZERO,
++                flags
++            }
++            .decode(true)
++            .is_none());
++        }
++    }
++}
+diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
+index 3144dfe..c964b8f 100644
+--- a/alvr/server_core/src/connection.rs
++++ b/alvr/server_core/src/connection.rs
+@@ -773,6 +773,7 @@ fn connection_pipeline(
+     let stream_config_packet = alvr_packets::encode_stream_config(
+         session_manager_lock.session(),
+         &NegotiatedStreamingConfig {
++            airframexr_picture_kind: None,
+             view_resolution: stream_view_resolution,
+             refresh_rate_hint: fps,
+             game_audio_sample_rate,

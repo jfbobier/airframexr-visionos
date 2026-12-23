@@ -66,10 +66,21 @@ jobs:
       - name: Build app (unsigned)
         run: |
           set -o pipefail
-          xcodebuild -project ALVRClient.xcodeproj -scheme ALVRClient -configuration Debug \
-            -destination 'generic/platform=visionOS' \
+          xcodebuild -project ALVRClient.xcodeproj -scheme ALVRClient -configuration Release \
+            -destination 'generic/platform=visionOS' -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee xcodebuild.log
+
+      - name: Archive unsigned application for inspection
+        run: |
+          app=$(find build/DerivedData/Build/Products/Release-xros -maxdepth 1 -name '*.app' -print -quit)
+          test -n "$app"
+          ditto -c -k --keepParent "$app" visionOS-unsigned.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: visionOS-unsigned
+          path: visionOS-unsigned.zip
 
       - name: Upload build log
         if: failure()

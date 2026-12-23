@@ -282,7 +282,7 @@ final class FakeCore: @unchecked Sendable {
                 let submitted: Bool = bytes.withUnsafeBufferPointer { p in
                     guard let cb = callback else { return false }
                     let started = CACurrentMediaTime()
-                    let r = cb(AlvrVideoFrameData(callback_context: nil, timestamp_ns: f.timestamp, buffer_ptr: p.baseAddress, buffer_size: UInt64(p.count)))
+                    let r = cb(AlvrVideoFrameData(callback_context: nil, timestamp_ns: f.timestamp, buffer_ptr: p.baseAddress, buffer_size: UInt64(p.count), picture_kind: 0))
                     let ms = (CACurrentMediaTime() - started) * 1000
                     if ms > 30 { HarnessLog.shared.event("callback_slow", ["ms": String(format: "%.1f", ms), "frame": "\(f.index)"]) }
                     return r

@@ -787,7 +787,7 @@ class Renderer {
         
         if queuedFrame != nil && !queuedFrame!.viewParamsValid /*&& EventHandler.shared.lastSubmittedTimestamp != queuedFrame!.timestamp*/ {
             alvr_report_compositor_start(queuedFrame!.timestamp, nalViewsPtr)
-            queuedFrame = QueuedFrame(imageBuffer: queuedFrame!.imageBuffer, timestamp: queuedFrame!.timestamp, viewParamsValid: true, viewParams: [nalViewsPtr[0], nalViewsPtr[1]])
+            queuedFrame = QueuedFrame(pictureKind: queuedFrame!.pictureKind, imageBuffer: queuedFrame!.imageBuffer, timestamp: queuedFrame!.timestamp, viewParamsValid: true, viewParams: [nalViewsPtr[0], nalViewsPtr[1]])
         }
 
         if EventHandler.shared.alvrInitialized && streamingActiveForFrame {

@@ -421,6 +421,27 @@ func evaluate(_ sc: Scenario, lastPhaseStart: Double, end: Double) -> Verdict {
 // MARK: - Main
 
 let args = CommandLine.arguments
+
+if args.dropFirst().first == "policy" {
+    let eh = EventHandler.shared
+    let kinds: [PictureKind] = [.unknown, .real, .generated, .resend]
+    for a in kinds { for b in kinds { for c in kinds {
+        eh.frameQueue.removeAll()
+        let start = eh.queueOverflowDrops
+        for (i, kind) in [a, b, c].enumerated() {
+            let ts = UInt64(i + 1)
+            let image = CVImageBuffer(frameIndex: UInt32(i), timestamp: ts)
+            eh.enqueueDecoded(QueuedFrame(pictureKind: kind, imageBuffer: image,
+                                          timestamp: ts, viewParamsValid: false, viewParams: []))
+            precondition(eh.queueOverflowDrops == start + (i == 2 ? 1 : 0))
+        }
+        let keepFirst = [a, b, c] == [.real, .generated, .real]
+        precondition(eh.frameQueue.map(\.timestamp) == (keepFirst ? [1, 3] : [2, 3]))
+        precondition(eh.frameQueue.allSatisfy { $0.imageBuffer.timestamp == $0.timestamp })
+    }}}
+    Swift.print("All 64 picture triples passed")
+    Glibc.exit(0)
+}
 func argValue(_ k: String) -> String? { args.firstIndex(of: k).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
 
 if args.count < 2 || args[1] == "list" {

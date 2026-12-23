@@ -186,6 +186,7 @@ typedef struct AlvrVideoFrameData {
     uint64_t timestamp_ns;
     const uint8_t *buffer_ptr;
     uint64_t buffer_size;
+    uint8_t picture_kind;
 } AlvrVideoFrameData;
 
 typedef struct AlvrStreamConfig {

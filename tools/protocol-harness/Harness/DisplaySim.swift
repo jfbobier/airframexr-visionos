@@ -114,7 +114,7 @@ final class DisplaySim: @unchecked Sendable {
             let p = UnsafeMutablePointer<AlvrViewParams>.allocate(capacity: 2)
             defer { p.deallocate() }
             alvr_report_compositor_start(queuedFrame!.timestamp, p)
-            queuedFrame = QueuedFrame(imageBuffer: queuedFrame!.imageBuffer, timestamp: queuedFrame!.timestamp, viewParamsValid: true, viewParams: [p[0], p[1]])
+            queuedFrame = QueuedFrame(pictureKind: queuedFrame!.pictureKind, imageBuffer: queuedFrame!.imageBuffer, timestamp: queuedFrame!.timestamp, viewParamsValid: true, viewParams: [p[0], p[1]])
         }
 
         // Renderer.swift:758-818: first frame of a stream declares the views (and starts a pipeline rebuild: not modelled)

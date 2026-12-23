@@ -162,6 +162,9 @@ class EventHandler: ObservableObject {
     var tickFresh = 0, tickResubmit = 0, tickReprojected = 0, tickNone = 0
     var tickWindowStart = 0.0
     var queueOverflowDrops = 0   // frames the decoder output dropped because the queue was full (written under frameQueueLock)
+    #if AIRFRAMEXR_TELEMETRY
+    private var savedEndpoints = 0
+    #endif
     private var tickDropsReported = 0
 
     /// Render thread, once per tick after the pick: sends the window when 10 s have passed.
@@ -177,10 +180,17 @@ class EventHandler: ObservableObject {
         let ticks = tickFresh + tickResubmit + tickReprojected + tickNone
         objc_sync_enter(frameQueueLock)
         let drops = queueOverflowDrops + catchUpDrops
+        #if AIRFRAMEXR_TELEMETRY
+        let saved = savedEndpoints
+        savedEndpoints = 0
+        #endif
         objc_sync_exit(frameQueueLock)
         let line = String(format: "va_ticks {\"v\":1,\"client\":\"visionos\",\"t\":%.2f,\"ticks\":%d,\"fresh\":%d,\"resubmit\":%d,\"reprojected\":%d,\"none\":%d,\"drops\":%d}",
                           dt, ticks, tickFresh, tickResubmit, tickReprojected, tickNone, drops - tickDropsReported)
         tickDropsReported = drops
+        #if AIRFRAMEXR_TELEMETRY
+        streamLog("policy window \(dt)s retained_real=\(saved)")
+        #endif
         tickFresh = 0; tickResubmit = 0; tickReprojected = 0; tickNone = 0; tickWindowStart = now
         line.withCString { alvr_log(UInt8(ALVR_LOG_LEVEL_ERROR.rawValue), $0) }   // errors are what the client forwards to the streamer's log
     }
@@ -311,6 +321,11 @@ class EventHandler: ObservableObject {
         consecutiveDecodeErrors = 0
         decoderRebuildPending = false
         frameQueue.removeAll()
+        frameQueueLastImageBuffer = nil
+        frameQueueLastTimestamp = 0
+        #if AIRFRAMEXR_TELEMETRY
+        savedEndpoints = 0
+        #endif
         lastQueuedFrame = nil
         lastSubmittedTimestamp = 0
         objc_sync_exit(frameQueueLock)
@@ -635,6 +650,20 @@ class EventHandler: ObservableObject {
         exit(0)
     }
     
+    // Caller holds frameQueueLock. Keep the normal poll and resubmission path unchanged.
+    func enqueueDecoded(_ frame: QueuedFrame) {
+        if frameQueue.count == 2 {
+            let index = PictureKind.overflowIndex(frameQueue[0].pictureKind,
+                                                  frameQueue[1].pictureKind, frame.pictureKind)
+            frameQueue.remove(at: index)
+            #if AIRFRAMEXR_TELEMETRY
+            if index == 1 { savedEndpoints += 1 }
+            #endif
+            queueOverflowDrops += 1
+        }
+        frameQueue.append(frame)
+    }
+
     // Poll for NALs and and, when decoded, add them to the frameQueue
     func handleNals(frameData: AlvrVideoFrameData) -> Bool {
         var retVal = true
@@ -661,6 +690,7 @@ class EventHandler: ObservableObject {
         }
         
         let timestamp = frameData.timestamp_ns
+        let pictureKind = PictureKind(rawValue: frameData.picture_kind) ?? .unknown
         let nal = UnsafeMutableBufferPointer<UInt8>(start: UnsafeMutablePointer(mutating: frameData.buffer_ptr), count: Int(frameData.buffer_size))
         
         objc_sync_enter(self.frameQueueLock)
@@ -746,6 +776,10 @@ class EventHandler: ObservableObject {
                     return
                 }
                 objc_sync_enter(frameQueueLock)
+                guard self.vtDecompressionSession === vtDecompressionSession else {
+                    objc_sync_exit(frameQueueLock)
+                    return
+                }
                 consecutiveDecodeErrors = 0
                 objc_sync_exit(frameQueueLock)
                 //print("Frame decoded")
@@ -772,40 +806,20 @@ class EventHandler: ObservableObject {
                 alvr_report_frame_decoded(timestamp)
 
                 objc_sync_enter(frameQueueLock)
+                // Stream teardown or a decoder replacement can race a late completion.
+                guard self.vtDecompressionSession === vtDecompressionSession else {
+                    objc_sync_exit(frameQueueLock)
+                    return
+                }
                 framesSinceLastDecode = 0
-                if frameQueueLastTimestamp != timestamp || true
-                {
-                    let dummyPose = AlvrPose()
-                    let viewParamsDummy = [AlvrViewParams(pose: dummyPose, fov: viewFovs[0]), AlvrViewParams(pose: dummyPose, fov: viewFovs[1])]
-
-                    // TODO: For some reason, really low frame rates seem to decode the wrong image for a split second?
-                    // But for whatever reason this is fine at high FPS.
-                    // From what I've read online, the only way to know if an H264 frame has actually completed is if
-                    // the next frame is starting, so keep this around for now just in case.
-                    if frameQueueLastImageBuffer != nil {
-                        //frameQueue.append(QueuedFrame(imageBuffer: frameQueueLastImageBuffer!, timestamp: frameQueueLastTimestamp))
-                        frameQueue.append(QueuedFrame(imageBuffer: imageBuffer, timestamp: timestamp, viewParamsValid: false, viewParams: viewParamsDummy))
-                    }
-                    else {
-                        frameQueue.append(QueuedFrame(imageBuffer: imageBuffer, timestamp: timestamp, viewParamsValid: false, viewParams: viewParamsDummy))
-                    }
-                    // TODO: make this configurable
-                    if frameQueue.count > 2 {
-                        queueOverflowDrops += 1
-                        frameQueue.removeFirst()
-                    }
-
-
-                    frameQueueLastTimestamp = timestamp
-                    frameQueueLastImageBuffer = imageBuffer
-                    timeLastFrameSent = CACurrentMediaTime()
-                }
-
-                // Pull the very last imageBuffer for a given timestamp
-                if frameQueueLastTimestamp == timestamp {
-                    frameQueueLastImageBuffer = imageBuffer
-                }
-
+                let dummyPose = AlvrPose()
+                let views = [AlvrViewParams(pose: dummyPose, fov: viewFovs[0]),
+                             AlvrViewParams(pose: dummyPose, fov: viewFovs[1])]
+                enqueueDecoded(QueuedFrame(pictureKind: pictureKind, imageBuffer: imageBuffer,
+                                           timestamp: timestamp, viewParamsValid: false, viewParams: views))
+                frameQueueLastTimestamp = timestamp
+                frameQueueLastImageBuffer = imageBuffer
+                timeLastFrameSent = CACurrentMediaTime()
                 objc_sync_exit(frameQueueLock)
                 //print("End VT callback")
             }
@@ -1225,7 +1239,20 @@ enum ConnectionState {
     case connected, disconnected, connecting
 }
 
+// Version 1 mirrors alvr_packets::picture::PictureKind. OFF, untagged and
+// unrecognized pictures follow the existing FIFO path.
+enum PictureKind: UInt8 {
+    case unknown = 0, real = 1, generated = 2, resend = 3
+
+    // Called only when the decoder would already discard a picture.
+    // A resend might be the first time that picture reached this headset.
+    static func overflowIndex(_ a: PictureKind, _ b: PictureKind, _ c: PictureKind) -> Int {
+        a == .real && b == .generated && c == .real ? 1 : 0
+    }
+}
+
 struct QueuedFrame {
+    var pictureKind: PictureKind = .unknown
     let imageBuffer: CVImageBuffer
     let timestamp: UInt64
     let viewParamsValid: Bool
