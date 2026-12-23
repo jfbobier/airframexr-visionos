@@ -2,25 +2,33 @@ name: Build
 
 # Compile check for the visionOS client: builds the Rust client core, repacks it as an
 # xcframework (same steps as build_and_repack.sh) and builds the app with the visionOS SDK.
-# No signing, no device. Uses GitHub's Xcode 27 runner image (visionOS 27 SDK).
+# Unsigned only. The manual SDK 26 fallback omits the visionOS 27-only
+# controller settings query. Store workflows always use the current SDK.
 
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      sdk26:
+        type: boolean
+        description: Use the older SDK without the visionOS 27 Home button query
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.ref }}-${{ inputs.sdk26 || false }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Xcode 27 (visionOS 27 SDK)
-    runs-on: xcode-27
+    name: Unsigned visionOS apps
+    runs-on: ${{ inputs.sdk26 && 'macos-26' || 'xcode-27' }}
+    env:
+      APP_CONDITIONS: ${{ inputs.sdk26 && 'IS_ALVR_APPSTORE XCODE_BETA_16 XCODE_BETA_26' || 'IS_ALVR_APPSTORE XCODE_BETA_16 XCODE_BETA_26 XCODE_BETA_27' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -68,6 +76,7 @@ jobs:
           set -o pipefail
           xcodebuild -project ALVRClient.xcodeproj -scheme ALVRClient -configuration Release \
             -destination 'generic/platform=visionOS' -derivedDataPath build/DerivedData \
+            "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$APP_CONDITIONS" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee xcodebuild.log
 
@@ -87,7 +96,7 @@ jobs:
           set -o pipefail
           xcodebuild -project ALVRClient.xcodeproj -scheme ALVRClient -configuration Release \
             -destination 'generic/platform=visionOS' -derivedDataPath build/DerivedData \
-            'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) AIRFRAMEXR_TELEMETRY AIRFRAMEXR_ENDPOINT_TEST' \
+            "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$APP_CONDITIONS AIRFRAMEXR_TELEMETRY AIRFRAMEXR_ENDPOINT_TEST" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee -a xcodebuild.log
           app=$(find build/DerivedData/Build/Products/Release-xros -maxdepth 1 -name '*.app' -print -quit)
