@@ -112,6 +112,7 @@ class Renderer {
     var videoBorderPipelineState_SecretYpCbCrFormats: MTLRenderPipelineState!
     var videoBorderPipelineState: MTLRenderPipelineState? // the one matching the frame being drawn
     var videoFrameDepthPipelineState: MTLRenderPipelineState!
+    var videoFrameDepthOnlyPipelineState: MTLRenderPipelineState!   // renderStreamingFrameDepth: no colour attachment, no fragment stage
     var fullscreenQuadBuffer:MTLBuffer!
     var unitVectorXYZBuffer:MTLBuffer!
     /// Steam Controller body wireframe. Built on first use rather than at init,
@@ -273,6 +274,13 @@ class Renderer {
                 depthFormat: layerRenderer?.configuration.depthFormat ?? renderDepthFormat,
                 viewCount: layerRenderer?.properties.viewCount ?? renderViewCount
         )
+        self.videoFrameDepthOnlyPipelineState = try! Renderer.buildRenderPipelineForVideoFrameDepthWithDevice(
+                device: self.device,
+                mtlVertexDescriptor: self.mtlVertexDescriptor,
+                colorFormat: .invalid,
+                depthFormat: layerRenderer?.configuration.depthFormat ?? renderDepthFormat,
+                viewCount: layerRenderer?.properties.viewCount ?? renderViewCount
+        )
         
         rebuildRenderPipelines()
 
@@ -390,6 +398,13 @@ class Renderer {
                 device: self.device,
                 mtlVertexDescriptor: self.mtlVertexDescriptor,
                 colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
+                depthFormat: layerRenderer?.configuration.depthFormat ?? renderDepthFormat,
+                viewCount: layerRenderer?.properties.viewCount ?? renderViewCount
+        )
+        self.videoFrameDepthOnlyPipelineState = try! Renderer.buildRenderPipelineForVideoFrameDepthWithDevice(
+                device: self.device,
+                mtlVertexDescriptor: self.mtlVertexDescriptor,
+                colorFormat: .invalid,
                 depthFormat: layerRenderer?.configuration.depthFormat ?? renderDepthFormat,
                 viewCount: layerRenderer?.properties.viewCount ?? renderViewCount
         )
@@ -527,7 +542,8 @@ class Renderer {
         let library = device.makeDefaultLibrary()
 
         let vertexFunction = library?.makeFunction(name: "videoFrameVertexShader")
-        let fragmentFunction = library?.makeFunction(name: "videoFrameDepthFragmentShader")
+        // colorFormat .invalid: depth only, no colour attachment and no fragment stage (the depth is the quad's vertex position)
+        let fragmentFunction = colorFormat == .invalid ? nil : library?.makeFunction(name: "videoFrameDepthFragmentShader")
 
         let pipelineDescriptor = MTLRenderPipelineDescriptor()
         pipelineDescriptor.label = "VideoFrameDepthRenderPipeline"
@@ -1183,13 +1199,10 @@ class Renderer {
     // Only renders the frame depth, used to correct depth after the overlay is rendered
     // because Apple's Metal renderer is kinda weird about it.
     func renderStreamingFrameDepth(commandBuffer: MTLCommandBuffer, renderTargetColor: MTLTexture, renderTargetDepth: MTLTexture, viewports: [MTLViewport], viewTransforms: [simd_float4x4], sentViewTangents: [simd_float4], realViewTangents: [simd_float4], nearZ: Double, farZ: Double, rasterizationRateMap: MTLRasterizationRateMap?, queuedFrame: QueuedFrame?) {
+        // Depth only (2.1.1). It attached the presented picture with load + dontCare: a full read of the colour every frame for nothing, and
+        // contents Metal leaves undefined after the pass. Klepton and OpenVRLink write this depth in their single colour pass; here the
+        // overlays come in between, so the pass stays, without the colour.
         let renderPassDescriptor = MTLRenderPassDescriptor()
-        renderPassDescriptor.colorAttachments[0].texture = renderTargetColor
-        renderPassDescriptor.colorAttachments[0].loadAction = .load
-        renderPassDescriptor.colorAttachments[0].storeAction = .dontCare
-        // With a chroma key the clear is transparent and the ring outside the declared frame is drawn by renderStreamingFrame (black where the
-        // frame's edge is picture, transparent where it is the key colour); without one the clear is the opaque black.
-        renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: chromaKeyEnabled ? 0.0 : 1.0)
         renderPassDescriptor.depthAttachment.texture = renderTargetDepth
         renderPassDescriptor.depthAttachment.loadAction = .clear
         renderPassDescriptor.depthAttachment.storeAction = .store
@@ -1208,7 +1221,7 @@ class Renderer {
         renderEncoder.pushDebugGroup("Draw ALVR Frame Depth")
         renderEncoder.setCullMode(.back)
         renderEncoder.setFrontFacing(.counterClockwise)
-        renderEncoder.setRenderPipelineState(videoFrameDepthPipelineState)
+        renderEncoder.setRenderPipelineState(videoFrameDepthOnlyPipelineState)
         renderEncoder.setDepthStencilState(depthStateAlways)
 #if !targetEnvironment(simulator)
         renderEncoder.setDepthClipMode(.clamp)

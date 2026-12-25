@@ -29,6 +29,10 @@ to Metal luma sampling. Copyright (c) 2017-2019 Advanced Micro Devices, Inc. See
   device default (1888 x 1792 physical pixels per eye against 2496 x 2432 on a 2025 beta; possibly 1.0 already on current visionOS).
   The app now asks for 1.0 once the layer runs and logs the quality before and after and the drawable's size; the 10 s `va_ticks` line carries the headset's GPU time per frame and the frames
   that finished after their presentation time (a `headset render` line in the streamer's log once a stream and whenever one is late).
+- Vertical field of view the right way up (2.1.1): on visionOS 2+ the frustum read from the projection matrix came back bottom before
+  top while every reader takes top first, so the app declared the vertical frustum upside down; with no streamer box the stream then
+  covered the band the display does not show and left the other edge to the stretched border. Needs the chart check on the headset.
+- The depth re-render after the overlays draws depth only (2.1.1): it no longer reads the whole picture back each frame.
 - Full-frame QP-map and warped bi-planar video share the same adaptive luma and chroma reconstruction.
   The Vision Pro **Sharpen in headset** checkbox on the streamer's field-of-view card toggles a light CAS correction
   during streaming. The PC's sharpening slider is independent. Leave it at zero for a headset comparison.

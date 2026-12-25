@@ -21,7 +21,10 @@ public extension LayerRenderer.Drawable {
         let top    =  n * (1 + m12) / m11
         let bottom =  n * (-1 + m12) / m11
         
-        return simd_float4(abs(left), abs(right), abs(bottom), abs(top))
+        // (left, right, top, bottom): the order of View.tangents (the visionOS 1 path below) and of every reader (the declared AlvrFov's up = z,
+        // ProjectiveTransform3D's topTangent = [2], the frame quad's shader). Until 2.1.1 this returned bottom before top, so on visionOS 2+ the
+        // app declared the frustum upside down (Klepton's kl_reproject_tangents and OpenVRLink's frustum read the same matrix the same way).
+        return simd_float4(abs(left), abs(right), abs(top), abs(bottom))
     }
     
     // Calculates a view transform which is orthogonal (with no rotational component),
