@@ -46,7 +46,6 @@ class MetalClientSystem {
 
     func startRenderLoop() {
         Task(priority: .userInteractive) {
-            renderer.rebuildRenderPipelines()
             let renderThread = Thread {
                 self.renderLoop()
             }
@@ -63,12 +62,12 @@ class MetalClientSystem {
     func applyRenderQuality() {
 #if XCODE_BETA_26
         if #available(visionOS 26.0, *) {
-            guard ContentStageConfiguration.renderQualityCeiling else {
+            guard layerRenderer.configuration.isFoveationEnabled else {
                 EventHandler.shared.streamLog("render quality left at \(layerRenderer.renderQuality) (no ceiling configured: no foveation)")
                 return
             }
             let before = layerRenderer.renderQuality
-            layerRenderer.renderQuality = .init(1.0)   // the ceiling ALVRClientApp configures
+            layerRenderer.renderQuality = layerRenderer.configuration.maxRenderQuality
             EventHandler.shared.streamLog("render quality \(before) -> \(layerRenderer.renderQuality) (ceiling \(layerRenderer.configuration.maxRenderQuality))")
         }
 #endif

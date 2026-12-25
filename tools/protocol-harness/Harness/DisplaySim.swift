@@ -1,7 +1,5 @@
-// The render thread, reduced to its protocol and frame-selection behaviour: MetalClientSystem.renderLoop
-// (MetalClientSystem.swift:58-93) + Renderer.renderFrame (Renderer.swift:668-1046) without Metal. The shared-state
-// accesses keep the real code's locking (or lack of it), so ThreadSanitizer sees the same races. Each block names the
-// lines it mirrors; when the real code changes, change this file with it.
+// Keep the protocol, frame pick and locking in sync with MetalClientSystem.renderLoop and
+// Renderer.renderFrame. Metal completion time and compositor timing are simulated.
 
 import Foundation
 import AppleShims
@@ -34,7 +32,6 @@ final class DisplaySim: @unchecked Sendable {
 
     func start() {
         running = true
-        // Renderer.swift:279-280
         EventHandler.shared.handleRenderStarted()
         EventHandler.shared.renderStarted = true
         HarnessLog.shared.event("render_started")
@@ -75,18 +72,19 @@ final class DisplaySim: @unchecked Sendable {
 
     private func renderFrame(presentation vsyncTime: Double) {
         let eh = EventHandler.shared
-        // Renderer.swift:670-673
         eh.framesRendered += 1
         eh.totalFramesRendered += 1
-        var streamingActiveForFrame = eh.streamingActive
+        let stream = eh.currentStream
+        let refreshRate = stream?.refreshRate ?? defaultRefreshRate
+        var streamingActiveForFrame = stream != nil
         var isReprojected = false
         var pickedFresh = false
         var queuedFrame: QueuedFrame? = nil
 
-        // Renderer.swift:688-702: the pick is EventHandler.pollFrameForDisplay (client code, compiled in)
+        // the pick is EventHandler.pollFrameForDisplay (client code, compiled in)
         objc_sync_enter(eh.frameQueueLock); let depthAtPick = eh.frameQueue.count; objc_sync_exit(eh.frameQueueLock)
         let pickStart = CACurrentMediaTime()
-        let pick = eh.pollFrameForDisplay(timeout: 0.008)
+        let pick = eh.pollFrameForDisplay(timeout: 0.008, stream: stream)
         HarnessStats.shared.count("pick_wait_ms_total", by: Int((CACurrentMediaTime() - pickStart) * 1e3))
         switch pick {
         case .resubmit(let f):
@@ -106,10 +104,10 @@ final class DisplaySim: @unchecked Sendable {
         case .none:
             HarnessStats.shared.count("pick_none")
         }
+        eh.reportTicksIfDue(streaming: streamingActiveForFrame)
         if queuedFrame == nil && streamingActiveForFrame { streamingActiveForFrame = false }
         let renderingStreaming = streamingActiveForFrame && queuedFrame != nil
 
-        // Renderer.swift:753-756
         if queuedFrame != nil && !queuedFrame!.viewParamsValid {
             let p = UnsafeMutablePointer<AlvrViewParams>.allocate(capacity: 2)
             defer { p.deallocate() }
@@ -117,7 +115,8 @@ final class DisplaySim: @unchecked Sendable {
             queuedFrame = QueuedFrame(pictureKind: queuedFrame!.pictureKind, imageBuffer: queuedFrame!.imageBuffer, timestamp: queuedFrame!.timestamp, viewParamsValid: true, viewParams: [p[0], p[1]])
         }
 
-        // Renderer.swift:758-818: first frame of a stream declares the views (and starts a pipeline rebuild: not modelled)
+        // first frame of a stream declares the views (and starts a pipeline rebuild: not modelled)
+        let displayFormat = eh.videoFormatForDisplay(for: stream)
         if eh.alvrInitialized && streamingActiveForFrame {
             if abs(eh.lastIpd - ipd) > 0.001 {
                 print("Send view config")
@@ -130,30 +129,35 @@ final class DisplaySim: @unchecked Sendable {
             }
         }
 
-        // Renderer.swift:848-850
         objc_sync_enter(eh.frameQueueLock)
         eh.framesSinceLastDecode += 1
         objc_sync_exit(eh.frameQueueLock)
 
-        // Renderer.swift:866-893: tracking for this presentation
+        // tracking for this presentation
         if eh.alvrInitialized && eh.lastIpd != -1 {
             WorldTracker.shared.sendTracking(reportedTargetTimestamp: vsyncTime)
         }
 
-        // Renderer.swift:903-913: the command buffer's completed handler runs on another thread after the GPU work
+        // Mirror the renderer’s warm-up and format gates.
+        var frameIsSuitableForDisplaying = stream?.decoded != nil
+        if eh.lastIpd == -1 || eh.framesRendered < Int(refreshRate) { frameIsSuitableForDisplaying = false }
+        if displayFormat == nil { frameIsSuitableForDisplaying = false }
+
+        // No compositor in this model. Use presentation as both the deadline and presentation time.
+        let timedRender = renderingStreaming && frameIsSuitableForDisplaying
+        let gpuStart = CACurrentMediaTime()
+        let gpuEnd = gpuStart + gpuMs / 1000
         let vsyncTimeNs = UInt64(vsyncTime * Double(NSEC_PER_SEC))
         let submitted = queuedFrame
         DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + gpuMs / 1000) {
-            if eh.alvrInitialized, let submitted, eh.markSubmitted(submitted.timestamp) {
+            if timedRender && eh.currentStream === stream {
+                eh.recordRender(start: gpuStart, end: gpuEnd, deadline: vsyncTime, presentation: vsyncTime)
+            }
+            if eh.alvrInitialized, let submitted, eh.markSubmitted(submitted.timestamp, stream: stream) {
                 let currentTimeNs = UInt64(CACurrentMediaTime() * Double(NSEC_PER_SEC))
                 alvr_report_submit(submitted.timestamp, vsyncTimeNs > currentTimeNs ? vsyncTimeNs - currentTimeNs : 0)
             }
         }
-
-        // Renderer.swift:920-938
-        var frameIsSuitableForDisplaying = true
-        if eh.lastIpd == -1 || eh.framesRendered < Int(refreshRate) { frameIsSuitableForDisplaying = false }
-        if eh.videoFormat == nil { frameIsSuitableForDisplaying = false }
 
         let shown: Shown
         if renderingStreaming && frameIsSuitableForDisplaying && queuedFrame != nil {
@@ -172,8 +176,7 @@ final class DisplaySim: @unchecked Sendable {
         // the frame's own CPU cost before endSubmission (encode + commit)
         usleep(1000)
 
-        // Renderer.swift:1044-1045
-        eh.publishShownFrame(queuedFrame)
+        eh.publishShownFrame(queuedFrame, stream: stream)
         eh.lastQueuedFramePose = nil
     }
 }

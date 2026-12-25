@@ -285,14 +285,6 @@ class WorldTracker {
     var debuggablesLock = NSObject()
     var currentAppleOriginFromAnchor: simd_float4x4 = simd_float4x4()
     
-    // Hand tracking
-    var lastLeftHandPose: AlvrPose = AlvrPose()
-    var lastLeftHandVel: (Float, Float, Float) = (0,0,0)
-    var lastLeftHandAngVel: (Float, Float, Float) = (0,0,0)
-    var lastRightHandPose: AlvrPose = AlvrPose()
-    var lastRightHandVel: (Float, Float, Float) = (0,0,0)
-    var lastRightHandAngVel: (Float, Float, Float) = (0,0,0)
-    
     // Controller haptics
     var leftHapticsStart: TimeInterval = 0
     var leftHapticsEnd: TimeInterval = 0
@@ -443,7 +435,6 @@ class WorldTracker {
     var lastHeadTimestamp: Double = 0.0
     
     var leftControllerAnchor: Any? = nil
-    var leftControllerPose: simd_float4x4? = nil
     var leftControllerLastLinVel: simd_float3 = simd_float3()
     var leftControllerLinVel: simd_float3 = simd_float3()
     var leftControllerAngVel: simd_float3 = simd_float3()
@@ -452,7 +443,6 @@ class WorldTracker {
     var leftControllerBatteryIsCharging: Bool = true
     
     var rightControllerAnchor: Any? = nil
-    var rightControllerPose: simd_float4x4? = nil
     var rightControllerLastLinVel: simd_float3 = simd_float3()
     var rightControllerLinVel: simd_float3 = simd_float3()
     var rightControllerAngVel: simd_float3 = simd_float3()
@@ -509,7 +499,20 @@ class WorldTracker {
         worldTracking = WorldTrackingProvider()
         handTracking = HandTrackingProvider()
         sceneReconstruction = SceneReconstructionProvider()
-        planeDetection =  PlaneDetectionProvider(alignments: [.horizontal, .vertical])
+        planeDetection = PlaneDetectionProvider(alignments: [.horizontal, .vertical])
+        // A replacement ARKit session starts with a new set of room and accessory anchors.
+        lockPlaneAnchors()
+        planeAnchors.removeAll()
+        planeCache.removeAll()
+        detectedFloorY = nil
+        unlockPlaneAnchors()
+        objc_sync_enter(controllerLock)
+        leftControllerAnchor = nil
+        rightControllerAnchor = nil
+        objc_sync_exit(controllerLock)
+        objc_sync_enter(steamControllerLock)
+        lastSteamControllerPose = nil
+        objc_sync_exit(steamControllerLock)
 
         // The Steam Controller is not a GCController and never appears in
         // ARKit, so nothing else in the tracking bring-up would ever open it.
@@ -550,7 +553,7 @@ class WorldTracker {
                         print("Error during accessory initialization: \(error)")
                     }
                 }
-                if let alvrSettings = Settings.getAlvrSettings() {
+                if let alvrSettings = EventHandler.shared.currentStream?.decoded {
                     let emulationMode = alvrSettings.headset.controllers?.emulation_mode ?? ""
                     if emulationMode == "PSVR2Sense" && detectedPsvr {
                             alvr_send_active_interaction_profile(WorldTracker.deviceIdLeftHand, WorldTracker.psvrInteractionProfile)
@@ -633,7 +636,8 @@ class WorldTracker {
         for await update in planeDetection.anchorUpdates {
             //print(update.event, update.anchor.classification, update.anchor.id, update.anchor.description)
             if update.anchor.classification == .window {
-                // Skip planes that are windows.
+                // An existing plane can be reclassified as a window.
+                removePlane(update.anchor)
                 continue
             }
             switch update.event {
@@ -660,7 +664,7 @@ class WorldTracker {
     // every time visionOS's centering changes.
     func processWorldTrackingUpdates() async {
         for await update in worldTracking.anchorUpdates {
-            let keepSteamVRCenter = await ALVRClientApp.gStore.settings.keepSteamVRCenter
+            let keepSteamVRCenter = GlobalSettingsStore.shared.snapshot().keepSteamVRCenter
             print(update.event, update.anchor.id, update.anchor.description, update.timestamp)
             
             switch update.event {
@@ -778,7 +782,6 @@ class WorldTracker {
                         if update.anchor.accessory.inherentChirality == .left {
                             objc_sync_enter(controllerLock)
                             leftControllerAnchor = update.anchor
-                            leftControllerPose = update.anchor.originFromAnchorTransform.asSanitized()
                             leftControllerLinVel = update.anchor.velocity.asSanitized()
                             leftControllerAngVel = update.anchor.angularVelocity.asSanitized()
                             //let timestampDiff = update.anchor.timestamp - leftControllerTimestamp
@@ -789,7 +792,6 @@ class WorldTracker {
                         else if update.anchor.accessory.inherentChirality == .right {
                             objc_sync_enter(controllerLock)
                             rightControllerAnchor = update.anchor
-                            rightControllerPose = update.anchor.originFromAnchorTransform.asSanitized()
                             rightControllerLinVel = update.anchor.velocity.asSanitized()
                             rightControllerAngVel = update.anchor.angularVelocity.asSanitized()
                             //let timestampDiff = update.anchor.timestamp - rightControllerTimestamp
@@ -800,7 +802,6 @@ class WorldTracker {
                         else if update.anchor.accessory.inherentChirality == .unspecified {
                             objc_sync_enter(controllerLock)
                             rightControllerAnchor = update.anchor
-                            rightControllerPose = update.anchor.originFromAnchorTransform.asSanitized()
                             rightControllerLinVel = update.anchor.velocity.asSanitized()
                             rightControllerAngVel = update.anchor.angularVelocity.asSanitized()
                             //let timestampDiff = update.anchor.timestamp - rightControllerTimestamp
@@ -812,15 +813,14 @@ class WorldTracker {
                         //lastHandsUpdatedTs = update.timestamp
                         break
                     case .removed:
-                        if update.anchor.accessory.inherentChirality == .left {
-                            leftControllerPose = nil
+                        objc_sync_enter(controllerLock)
+                        if (leftControllerAnchor as? AccessoryAnchor)?.id == update.anchor.id {
+                            leftControllerAnchor = nil
                         }
-                        else if update.anchor.accessory.inherentChirality == .right {
-                            rightControllerPose = nil
+                        if (rightControllerAnchor as? AccessoryAnchor)?.id == update.anchor.id {
+                            rightControllerAnchor = nil
                         }
-                        else if update.anchor.accessory.inherentChirality == .unspecified {
-                            rightControllerPose = nil
-                        }
+                        objc_sync_exit(controllerLock)
                         break
                     }
                 }
@@ -894,7 +894,7 @@ class WorldTracker {
     /// The vertical shift for the game: only the user's floor height offset, added to whatever the headset reports.
     /// The head height is shown in the Entry window (next launch) so the user can judge whether it is needed.
     func floorShift(headY: Float) -> Float {
-        let settings = ALVRClientApp.gStore.settings
+        let settings = GlobalSettingsStore.shared.snapshot()
         let shift = Float(settings.heightOffsetCm) / 100.0
         let now = CACurrentMediaTime()
         if now - lastFloorLogTime > 2.0 {
@@ -932,12 +932,13 @@ class WorldTracker {
     }
 
     private func cachedPlaneData(from anchor: PlaneAnchor) -> CachedPlaneData {
-        let transform = anchor.originFromAnchorTransform
+        // Width and height describe the oriented extent, which can move relative to the mesh origin.
+        let extent = anchor.geometry.extent
+        let transform = anchor.originFromAnchorTransform * extent.anchorFromExtentTransform
         let position = SIMD3<Float>(transform.columns.3.x, transform.columns.3.y, transform.columns.3.z)
         let normal = normalize(SIMD3<Float>(transform.columns.1.x, transform.columns.1.y, transform.columns.1.z))
         let right = normalize(SIMD3<Float>(transform.columns.0.x, transform.columns.0.y, transform.columns.0.z))
         let forward = normalize(SIMD3<Float>(transform.columns.2.x, transform.columns.2.y, transform.columns.2.z))
-        let extent = anchor.geometry.extent
 
         let halfWidth = extent.width / 2.0
         let halfHeight = extent.height / 2.0
@@ -976,6 +977,37 @@ class WorldTracker {
         WorldTracker.shared.debuggableMeshes.append((mat, color))
     }
     
+    /// Use only tracked controller positions. Empty hands and untracked accessories supply no point.
+    func chaperoneControllers() -> (left: SIMD3<Float>?, right: SIMD3<Float>?) {
+        var left: SIMD3<Float>?
+        var right: SIMD3<Float>?
+#if XCODE_BETA_26
+        if #available(visionOS 26.0, *) {
+            func position(_ value: Any?) -> SIMD3<Float>? {
+                guard let anchor = value as? AccessoryAnchor, anchor.isTracked,
+                      anchor.accessory.locations.contains(.grip) else { return nil }
+                let grip = anchor.coordinateSpace(for: .grip, correction: .none)
+                return grip.ancestorFromSpaceTransformFloat().matrix.columns.3.asFloat3()
+            }
+            objc_sync_enter(controllerLock)
+            let anchors = (leftControllerAnchor, rightControllerAnchor)
+            objc_sync_exit(controllerLock)
+            left = position(anchors.0)
+            right = position(anchors.1)
+        }
+#endif
+        // The Steam Controller has no ARKit accessory anchor. Its fused pose is already in room space.
+        if let fused = currentSteamControllerPose(), fused.positionObserved {
+            if left == nil && fused.heldLeft {
+                left = fused.position + fused.orientation.act(IbexModel.gripAnchor(isLeft: true))
+            }
+            if right == nil && fused.heldRight {
+                right = fused.position + fused.orientation.act(IbexModel.gripAnchor(isLeft: false))
+            }
+        }
+        return (left, right)
+    }
+
     func enqueueHapticsPulse(isLeft: Bool, amplitude: Float, duration: TimeInterval) {
         let now = CACurrentMediaTime()
         if isLeft {
@@ -999,27 +1031,17 @@ class WorldTracker {
 
     func controllerToAlvrDeviceMotion(_ isLeft: Bool, _ targetTs: Double) -> AlvrDeviceMotion? {
         let device_id = isLeft ? WorldTracker.deviceIdLeftHand : WorldTracker.deviceIdRightHand
-        if (isLeft ? self.leftControllerPose : self.rightControllerPose) == nil || self.accessoryTracking == nil {
+        if self.accessoryTracking == nil {
             return nil
         }
         if #available(visionOS 26.0, *) {
             objc_sync_enter(controllerLock)
-            if isLeft && self.leftControllerAnchor == nil { // crashes?
+            guard let controllerAnchor = (isLeft ? leftControllerAnchor : rightControllerAnchor) as? AccessoryAnchor,
+                  let accessoryProvider = accessoryTracking as? AccessoryTrackingProvider else {
                 objc_sync_exit(controllerLock)
                 return nil
             }
-            else if !isLeft && self.rightControllerAnchor == nil { // crashes?
-                objc_sync_exit(controllerLock)
-                return nil
-            }
-            let controllerAnchor = (isLeft ? self.leftControllerAnchor : self.rightControllerAnchor) as? AccessoryAnchor?
-            if controllerAnchor == nil {
-                objc_sync_exit(controllerLock)
-                return nil
-            }
-            let accessoryProvider = self.accessoryTracking as! AccessoryTrackingProvider
-            
-            let predictedAnchor = accessoryProvider.predictAnchor(for: controllerAnchor!!, at: targetTs)
+            let predictedAnchor = accessoryProvider.predictAnchor(for: controllerAnchor, at: targetTs)
             if predictedAnchor == nil {
                 objc_sync_exit(controllerLock)
                 return nil
@@ -1411,7 +1433,7 @@ class WorldTracker {
         var adjPosition = simd_float3()
         let tipOffset: Float = -0.02522 * 2 // For some reason all the controller models have this offset? TODO: XYZ per-controller?
         
-        if let otherSettings = Settings.getAlvrSettings() {
+        if let otherSettings = EventHandler.shared.currentStream?.decoded {
             let emulationMode = otherSettings.headset.controllers?.emulation_mode ?? ""
             if emulationMode == "RiftSTouch" {
                 adjUpDown = simd_quatf(from: simd_float3(0.0, 1.0, 0.0), to: simd_normalize(simd_float3(0.0, 1.0, 1.7349951)))
@@ -1764,7 +1786,7 @@ class WorldTracker {
             //print(controller.vendorName, controller.physicalInputProfile.elements, controller.physicalInputProfile.allButtons)
 
             controller.input.inputStateQueueDepth = 1
-            let claimHomeButton = ALVRClientApp.gStore.settings.claimControllerHomeButton
+            let claimHomeButton = GlobalSettingsStore.shared.snapshot().claimControllerHomeButton
             if claimHomeButton {
                 // visionOS keeps the PS/Home button for itself unless the app asks to receive it and the user
                 // listed the app under Home Button Overrides (Settings > General > Game Controller, visionOS 27).
@@ -2241,8 +2263,9 @@ class WorldTracker {
         //
         // That aside, if we add an anchor at (0,0,0), we will get reports in processWorldTrackingUpdates()
         // every time the user recenters.
-        if (!self.worldTrackingAddedOriginAnchor && sentPoses > 300) || (!self.worldTrackingAddedOriginAnchor && !ALVRClientApp.gStore.settings.keepSteamVRCenter) {
-            if self.worldOriginAnchor == nil && ALVRClientApp.gStore.settings.keepSteamVRCenter {
+        let keepCenter = GlobalSettingsStore.shared.snapshot().keepSteamVRCenter
+        if !worldTrackingAddedOriginAnchor && (sentPoses > 300 || !keepCenter) {
+            if worldOriginAnchor == nil && keepCenter {
                 self.worldOriginAnchor = WorldAnchor(originFromAnchorTransform: matrix_identity_float4x4)
                 self.worldTrackingSteamVRTransform = matrix_identity_float4x4
                 

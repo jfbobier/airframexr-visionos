@@ -11,8 +11,7 @@ final class ChaperoneSystem {
     }
 
     var baseColor = simd_float3(0.0, 0.8, 1.0) // Cyan
-    var handRadius: Float { handRadiusValue }
-    var hasActiveState: Bool { !planeStates.isEmpty }
+    private(set) var isEnabled = false
 
     private struct PlaneState {
         var alpha: Float
@@ -23,8 +22,8 @@ final class ChaperoneSystem {
 
     private struct Points {
         let bodyCenter: SIMD3<Float>
-        let leftHand: SIMD3<Float>
-        let rightHand: SIMD3<Float>
+        let leftController: SIMD3<Float>?
+        let rightController: SIMD3<Float>?
     }
 
     private var planeStates: [UUID: PlaneState] = [:]
@@ -38,7 +37,7 @@ final class ChaperoneSystem {
 
     private let bodyFadeRatio: Float = 0.5
     private let handFadeRatio: Float = 0.5
-    private let handRadiusValue: Float = 0.2 // 20cm detection radius for hands/controllers
+    private let controllerRadius: Float = 0.2 // 20cm detection radius for controllers
     private let bodyHeight: Float = 1.7 // Approximate body height
     private let exitMargin: Float = 0.05 // 5cm
     private let handExitMargin: Float = 0.03 // 3cm
@@ -70,6 +69,14 @@ final class ChaperoneSystem {
 #endif
 
     func reset() {
+        isEnabled = false
+        frameIndex = 0
+        frameCounter = 0
+        seatInBoundsStartTime = nil
+        seatedActive = false
+        lastSeatPlane = nil
+        lastSeatPlaneTime = 0
+        renderables.removeAll(keepingCapacity: true)
         planeStates.removeAll()
         recomputeIntervalFrames = 3
         leftHapticsLastTime = 0.0
@@ -84,14 +91,11 @@ final class ChaperoneSystem {
     }
 
     func update(planes: [(PlaneAnchor, WorldTracker.CachedPlaneData)],
-                headPose: simd_float4x4,
-                leftHandPose: AlvrPose,
-                rightHandPose: AlvrPose,
-                worldFromSteamVR: simd_float4x4,
+                headPosition: SIMD3<Float>,
+                leftController: SIMD3<Float>?,
+                rightController: SIMD3<Float>?,
                 chaperoneDistanceCm: Int,
                 now: Double,
-                leftControllerPresent: Bool,
-                rightControllerPresent: Bool,
                 enqueuePulse: (Bool, Float, Double) -> Void) -> Output {
         guard chaperoneDistanceCm > 0 else {
             reset()
@@ -102,12 +106,13 @@ final class ChaperoneSystem {
 #endif
         }
 
+        isEnabled = true
         let chaperoneRadius = Float(chaperoneDistanceCm) / 100.0 // Convert cm to meters
         renderables.removeAll(keepingCapacity: true)
         renderables.reserveCapacity(planes.count)
 
-        frameIndex = (frameIndex + 1) % 60
         let recomputeTargets = frameIndex % recomputeIntervalFrames == 0
+        frameIndex = (frameIndex + 1) % 60
 #if CHAPERONE_PROFILE
         profileRecomputeSamples += 1
         if recomputeTargets {
@@ -139,11 +144,12 @@ final class ChaperoneSystem {
         var minLeftHandDistance: Float? = nil
         var minRightHandDistance: Float? = nil
 
-        let points = chaperonePoints(headPose: headPose, leftHandPose: leftHandPose, rightHandPose: rightHandPose, worldFromSteamVR: worldFromSteamVR)
-        let headPosition = SIMD3<Float>(headPose.columns.3.x, headPose.columns.3.y, headPose.columns.3.z)
+        // Head, controller grips and plane extents all use the same ARKit room coordinates.
+        let points = Points(bodyCenter: headPosition - SIMD3<Float>(0, bodyHeight / 2, 0),
+                            leftController: leftController, rightController: rightController)
         let isSeated = evaluateSeatedState(planes: planes, headPosition: headPosition, now: now)
 
-        let maxHandRange = handRadiusValue + (handRadiusValue * handFadeRatio)
+        let maxHandRange = controllerRadius + (controllerRadius * handFadeRatio)
         let maxBodyRange = chaperoneRadius + (chaperoneRadius * bodyFadeRatio)
         let maxRange = max(maxHandRange, maxBodyRange)
 
@@ -171,7 +177,8 @@ final class ChaperoneSystem {
         }
 
         for (plane, cachedPlane) in planesToProcess {
-            let isSeatedHorizontal = isSeatedHorizontalPlane(cachedPlane)
+            // Suppress the seat itself. Nearby tables and other surfaces still need warnings.
+            let isSeatedHorizontal = cachedPlane.id == lastSeatPlane?.id && isSeatedHorizontalPlane(cachedPlane)
             if shouldCullPlane(cachedPlane, points: points, maxRange: maxRange) {
                 continue
             }
@@ -254,8 +261,6 @@ final class ChaperoneSystem {
 
         emitHaptics(leftDistance: minLeftHandDistance,
                     rightDistance: minRightHandDistance,
-                    leftControllerPresent: leftControllerPresent,
-                    rightControllerPresent: rightControllerPresent,
                     now: now,
                     enqueuePulse: enqueuePulse)
 
@@ -297,7 +302,7 @@ final class ChaperoneSystem {
         let rightDistance: Float?
     }
 
-    // Determines seated mode using horizontal planes; caches a last-seen plane to survive classification dropouts.
+    // Use detected seats for seated mode and tolerate short tracking gaps.
     private func evaluateSeatedState(planes: [(PlaneAnchor, WorldTracker.CachedPlaneData)], headPosition: SIMD3<Float>, now: Double) -> Bool {
         var isWithinSeat = false
         var seatPlaneForState: WorldTracker.CachedPlaneData? = nil
@@ -370,8 +375,8 @@ final class ChaperoneSystem {
 
         let planePosition = cachedPlane.position
         let bodyDistanceSq = simd_length_squared(points.bodyCenter - planePosition)
-        let leftDistanceSq = simd_length_squared(points.leftHand - planePosition)
-        let rightDistanceSq = simd_length_squared(points.rightHand - planePosition)
+        let leftDistanceSq = points.leftController.map { simd_length_squared($0 - planePosition) } ?? .infinity
+        let rightDistanceSq = points.rightController.map { simd_length_squared($0 - planePosition) } ?? .infinity
         let minDistanceSq = min(bodyDistanceSq, min(leftDistanceSq, rightDistanceSq))
         let paddedRange = cachedPlane.boundingRadius + maxRange
         let paddedRangeSq = paddedRange * paddedRange
@@ -379,16 +384,13 @@ final class ChaperoneSystem {
     }
 
     private func isSeatedHorizontalPlane(_ cachedPlane: WorldTracker.CachedPlaneData) -> Bool {
-        if cachedPlane.classification == .ceiling || cachedPlane.classification == .floor {
-            return false
-        }
-        return abs(cachedPlane.normal.y) > seatedVerticalNormalMaxY
+        cachedPlane.classification == .seat && abs(cachedPlane.normal.y) > seatedVerticalNormalMaxY
     }
 
     // Computes per-plane proximity, returning max alpha and the min distance; no alpha smoothing here.
     private func computeProximity(cachedPlane: WorldTracker.CachedPlaneData, points: Points, chaperoneRadius: Float, state: PlaneState) -> ProximityResult? {
         let effectiveBodyRadius = chaperoneRadius + (state.targetAlpha > 0.0 ? exitMargin : 0.0)
-        let effectiveHandRadius = handRadiusValue + (state.targetAlpha > 0.0 ? handExitMargin : 0.0)
+        let effectiveHandRadius = controllerRadius + (state.targetAlpha > 0.0 ? handExitMargin : 0.0)
         guard let proximity = proximityToPlane(plane: cachedPlane, points: points, bodyRadius: effectiveBodyRadius, handRadius: effectiveHandRadius) else {
             return nil
         }
@@ -428,10 +430,10 @@ final class ChaperoneSystem {
         }
     }
 
-    // Emits controller pulses with cooldown; skips if no controller or below amplitude threshold.
-    private func emitHaptics(leftDistance: Float?, rightDistance: Float?, leftControllerPresent: Bool, rightControllerPresent: Bool, now: Double, enqueuePulse: (Bool, Float, Double) -> Void) {
-        if let distance = leftDistance, leftControllerPresent {
-            let normalized = max(0.0, min(1.0, (handRadiusValue - distance) / handRadiusValue))
+    // Distances are present only for tracked controllers within range.
+    private func emitHaptics(leftDistance: Float?, rightDistance: Float?, now: Double, enqueuePulse: (Bool, Float, Double) -> Void) {
+        if let distance = leftDistance {
+            let normalized = max(0.0, min(1.0, (controllerRadius - distance) / controllerRadius))
             let amplitude = hapticsAmplitudeScale * normalized
             if amplitude >= hapticsMinAmplitude && now - leftHapticsLastTime >= hapticsCooldown {
                 leftHapticsLastTime = now
@@ -439,30 +441,14 @@ final class ChaperoneSystem {
             }
         }
 
-        if let distance = rightDistance, rightControllerPresent {
-            let normalized = max(0.0, min(1.0, (handRadiusValue - distance) / handRadiusValue))
+        if let distance = rightDistance {
+            let normalized = max(0.0, min(1.0, (controllerRadius - distance) / controllerRadius))
             let amplitude = hapticsAmplitudeScale * normalized
             if amplitude >= hapticsMinAmplitude && now - rightHapticsLastTime >= hapticsCooldown {
                 rightHapticsLastTime = now
                 enqueuePulse(false, amplitude, hapticsDuration)
             }
         }
-    }
-
-    // Converts head/hand poses into world-space points; body center is head minus a fixed height.
-    private func chaperonePoints(headPose: simd_float4x4, leftHandPose: AlvrPose, rightHandPose: AlvrPose, worldFromSteamVR: simd_float4x4) -> Points {
-        let headPosition = SIMD3<Float>(headPose.columns.3.x, headPose.columns.3.y, headPose.columns.3.z)
-        let bodyCenter = SIMD3<Float>(headPosition.x, headPosition.y - bodyHeight / 2.0, headPosition.z)
-
-        let leftHandPoseSteamVR = simd_float4(leftHandPose.position.0, leftHandPose.position.1, leftHandPose.position.2, 1.0)
-        let leftHandPoseWorld = worldFromSteamVR * leftHandPoseSteamVR
-        let leftHandPosition = SIMD3<Float>(leftHandPoseWorld.x, leftHandPoseWorld.y, leftHandPoseWorld.z)
-
-        let rightHandPoseSteamVR = simd_float4(rightHandPose.position.0, rightHandPose.position.1, rightHandPose.position.2, 1.0)
-        let rightHandPoseWorld = worldFromSteamVR * rightHandPoseSteamVR
-        let rightHandPosition = SIMD3<Float>(rightHandPoseWorld.x, rightHandPoseWorld.y, rightHandPoseWorld.z)
-
-        return Points(bodyCenter: bodyCenter, leftHand: leftHandPosition, rightHand: rightHandPosition)
     }
 
     // Fast distance to plane if the point is inside plane bounds + margin; used to set recompute cadence.
@@ -509,7 +495,7 @@ final class ChaperoneSystem {
         return sqrt((dx * dx) + (dy * dy) + (dz * dz))
     }
 
-    // Gathers body/hand distances within their radii; returns nil only if all are out of range.
+    // Missing controllers contribute neither distance nor haptics.
     private func proximityToPlane(plane: WorldTracker.CachedPlaneData, points: Points, bodyRadius: Float, handRadius: Float) -> (bodyDistance: Float?, leftDistance: Float?, rightDistance: Float?)? {
         var bodyDistance: Float? = nil
         var leftDistance: Float? = nil
@@ -518,10 +504,10 @@ final class ChaperoneSystem {
         if let distance = distanceToPlane(points.bodyCenter, plane: plane), distance <= bodyRadius {
             bodyDistance = distance
         }
-        if let distance = distanceToPlane(points.leftHand, plane: plane), distance <= handRadius {
+        if let point = points.leftController, let distance = distanceToPlane(point, plane: plane), distance <= handRadius {
             leftDistance = distance
         }
-        if let distance = distanceToPlane(points.rightHand, plane: plane), distance <= handRadius {
+        if let point = points.rightController, let distance = distanceToPlane(point, plane: plane), distance <= handRadius {
             rightDistance = distance
         }
 
@@ -533,7 +519,7 @@ final class ChaperoneSystem {
 
     // Linear fade from max to zero using a radius-based fade ratio.
     private func chaperoneAlpha(distance: Float, chaperoneRadius: Float, isHandProximity: Bool) -> Float {
-        let actualRadius = isHandProximity ? handRadiusValue : chaperoneRadius
+        let actualRadius = isHandProximity ? controllerRadius : chaperoneRadius
         let fadeDistance = actualRadius * (isHandProximity ? handFadeRatio : bodyFadeRatio)
 
         let maxAlpha: Float = 0.7

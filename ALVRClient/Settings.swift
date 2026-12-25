@@ -113,47 +113,30 @@ struct SettingsCodables {
     }
 }
 
-struct Settings {
-    private init() {}
-    
-    static var _cached: SettingsCodables.Settings?
+/// Immutable for one StreamingStarted event. Identity distinguishes reconnects with identical settings.
+final class StreamSettings {
+    let start: StreamingStarted_Body
+    let decoded: SettingsCodables.Settings?
+    let refreshRate: Float
 
-    private static func parseSettingsJsonCString<T: Decodable>(getJson: (UnsafeMutablePointer<CChar>?) -> UInt64, type: T.Type) -> T? {
-        let len = getJson(nil)
-        if len == 0 {
-            return nil
-        }
-
-        let buffer = UnsafeMutableBufferPointer<CChar>.allocate(capacity: Int(len))
-        defer { buffer.deallocate() }
-
-        _ = getJson(buffer.baseAddress)
-        let data = Data(bytesNoCopy: buffer.baseAddress!, count: Int(len) - 1, deallocator: .none)
-        
-        // Helper to see/debug JSON
-        /*if let utf8String = String(bytes: data, encoding: .utf8) {
-            print(utf8String.trimmingCharacters(in: ["\0"]))
-        }*/
-        
-        do {
-            return try JSONDecoder().decode(T.self, from: data)
-        }
-        catch {
-            return nil
-        }
+    // Only the event thread calls this, before polling again. In client_core alvr_poll_event
+    // replaces the JSON. The size query and the unbounded C copy must see the same string.
+    init(_ start: StreamingStarted_Body) {
+        self.start = start
+        self.decoded = Self.readSettings()
+        self.refreshRate = EventHandler.effectiveRefreshRate(setting: VideoHandler.streamFPS,
+                                                           negotiated: start.refresh_rate_hint,
+                                                           deviceDefault: defaultRefreshRate)
     }
 
-    public static func getAlvrSettings() -> SettingsCodables.Settings? {
-        if Settings._cached != nil {
-            return Settings._cached
+    private static func readSettings() -> SettingsCodables.Settings? {
+        guard let count = Int(exactly: alvr_get_settings_json(nil)), count > 1 else { return nil }
+        var data = Data(count: count)
+        let copied = data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            alvr_get_settings_json(bytes.bindMemory(to: CChar.self).baseAddress)
         }
-
-        let val = parseSettingsJsonCString(getJson: alvr_get_settings_json, type: SettingsCodables.Settings.self)
-        Settings._cached = val
-        return val
-    }
-    
-    public static func clearSettingsCache() {
-        Settings._cached = nil
+        guard copied == UInt64(count), data.last == 0 else { return nil }
+        data.removeLast()
+        return try? JSONDecoder().decode(SettingsCodables.Settings.self, from: data)
     }
 }

@@ -31,8 +31,7 @@ struct ChromaKeyParams: Equatable {
 
     /// The client's own chroma key wins when it is switched on; otherwise the streamer's, if it
     /// asked for one and the client accepts it.
-    /// The key needs visionOS 2 (the Metal shader discards keyed pixels).
-    static func current(_ settings: GlobalSettings) -> ChromaKeyParams {
+    static func current(_ settings: GlobalSettings, passthrough: SettingsCodables.PassthroughMode?) -> ChromaKeyParams {
         var params = ChromaKeyParams()
         if #unavailable(visionOS 2.0) {
             return params
@@ -43,7 +42,7 @@ struct ChromaKeyParams: Equatable {
             params.lerpDistRange = simd_float2(settings.chromaKeyDistRangeMin, settings.chromaKeyDistRangeMax)
             return params
         }
-        if settings.chromaKeyFromStreamer, let passthrough = Settings.getAlvrSettings()?.video.passthrough {
+        if settings.chromaKeyFromStreamer, let passthrough {
             switch passthrough {
             case .rgbChromaKey(let rgb):
                 params.enabled = true
@@ -67,10 +66,6 @@ struct ChromaKeyParams: Equatable {
             }
         }
         return params
-    }
-
-    func wantsRebuild(for settings: GlobalSettings) -> Bool {
-        return self != ChromaKeyParams.current(settings)
     }
 
     func setFunctionConstants(_ constants: MTLFunctionConstantValues) {

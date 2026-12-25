@@ -10,7 +10,6 @@ import AppleShims
 let renderWidth = Int(1888)          // MetalClientSystem.swift:26
 let renderHeight = Int(1824)         // MetalClientSystem.swift:27
 let defaultRefreshRate = Float(90.0) // VideoHandler.swift:17 (no AV1 hardware decoder => 90)
-var refreshRate = defaultRefreshRate // VideoHandler.swift:18
 
 // MARK: - print / exit: the client's own calls land in the harness log
 
@@ -101,8 +100,6 @@ final class InputDebugSession {
     func resume() {}
 }
 
-enum Settings { static func clearSettingsCache() {} }
-
 // MARK: - VideoHandler (decoder stand-in)
 
 /// The harness's NAL layout (FakeCore writes it): start code, NAL type byte (0x26 IDR, 0x02 P), config id, frame index.
@@ -125,6 +122,11 @@ enum FakeNal {
 }
 
 struct VideoHandler {
+    // Keep the old-rate negative control available for rate_follows_hint.
+    static var streamFPS: String {
+        ProcessInfo.processInfo.environment["HARNESS_OLD_RATE"] == "1" ? String(defaultRefreshRate) : "Default"
+    }
+
     /// VideoHandler.swift:125-194: a session per config; nil (and a "format fail" line) when the config bytes are unusable.
     static func createVideoDecoder(initialNals: UnsafeMutableBufferPointer<UInt8>, codec: Int) -> (VTDecompressionSession?, CMFormatDescription?) {
         guard initialNals.count >= 17, initialNals[4] == FakeNal.configType else {
@@ -135,9 +137,6 @@ struct VideoHandler {
         let fmt = CMFormatDescription(width: Int(FakeNal.readLe(initialNals, 9)), height: Int(FakeNal.readLe(initialNals, 13)),
                                       configId: FakeNal.readLe(initialNals, 5))
         print(fmt)
-        // VideoHandler.swift:185 applyRefreshRate (HARNESS_OLD_RATE=1: the 1.3.6 behaviour, the device default whatever the stream negotiated)
-        refreshRate = ProcessInfo.processInfo.environment["HARNESS_OLD_RATE"] == "1" ? defaultRefreshRate
-            : EventHandler.effectiveRefreshRate(setting: "Default", negotiated: EventHandler.shared.negotiatedRefreshRate, deviceDefault: defaultRefreshRate)
         HarnessLog.shared.event("decoder_created", ["config": "\(fmt.configId)", "size": "\(fmt.width)x\(fmt.height)"])
         return (VTDecompressionSession(format: fmt), fmt)
     }

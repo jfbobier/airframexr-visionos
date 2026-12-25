@@ -27,6 +27,7 @@ typedef NS_ENUM(EnumBackingType, BufferIndex)
     BufferIndexEncodingUniforms = 4,
     BufferIndexVRR = 5,
     BufferIndexVideoOptions = 6,
+    BufferIndexDepthClear = 7,
 };
 
 typedef NS_ENUM(EnumBackingType, VertexAttribute)
@@ -51,6 +52,7 @@ typedef struct
 typedef struct
 {
     Uniforms uniforms[2];
+    int firstView; // Zero for layered stereo, the eye index for a dedicated texture.
 } UniformsArray;
 
 typedef struct

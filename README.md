@@ -27,12 +27,19 @@ to Metal luma sampling. Copyright (c) 2017-2019 Advanced Micro Devices, Inc. See
 - Metal renderer only. The RealityKit renderer and its options are removed, so there is one code path to tune.
 - Render quality at its ceiling (2.1.1): the layer was configured for quality 1.0 but never asked to draw at it, so it drew at the
   device default (1888 x 1792 physical pixels per eye against 2496 x 2432 on a 2025 beta; possibly 1.0 already on current visionOS).
-  The app now asks for 1.0 once the layer runs and logs the quality before and after and the drawable's size; the 10 s `va_ticks` line carries the headset's GPU time per frame and the frames
-  that finished after their presentation time (a `headset render` line in the streamer's log once a stream and whenever one is late).
+  On visionOS 26 or later with foveation enabled, the app requests the layer's configured maximum once the layer runs.
+  It logs the requested quality and drawable size. Each 10 s `va_ticks` window reports valid GPU samples, mean and maximum
+  GPU time, finishes past the rendering deadline and finishes past presentation. Look for `headset render` in the streamer
+  log in the third window and during overruns. The counts use GPU completion timestamps. They do not measure displayed drops.
 - Vertical field of view the right way up (2.1.1): on visionOS 2+ the frustum read from the projection matrix came back bottom before
   top while every reader takes top first, so the app declared the vertical frustum upside down; with no streamer box the stream then
   covered the band the display does not show and left the other edge to the stretched border. Needs the chart check on the headset.
-- The depth re-render after the overlays draws depth only (2.1.1): it no longer reads the whole picture back each frame.
+- A layered stereo drawable uses one Metal render pass for both eyes. If the compositor supplies dedicated textures,
+  each eye uses one pass with its own colour, depth, viewport and rate map. The picture writes colour and compositor
+  depth together. The chroma-key border adds a colour-only draw. Visible wireframe and proximity geometry use
+  temporary depth within the same pass, then the renderer restores the picture depth. An idle chaperone adds no draws.
+- The event thread reads the server settings once per stream. The renderer, tracking and decoder use the same
+  negotiated settings. Reconnecting retires the old stream's frame submissions and pipeline selection.
 - Full-frame QP-map and warped bi-planar video share the same adaptive luma and chroma reconstruction.
   The Vision Pro **Sharpen in headset** checkbox on the streamer's field-of-view card toggles a light CAS correction
   during streaming. The PC's sharpening slider is independent. Leave it at zero for a headset comparison.
@@ -74,6 +81,11 @@ to Metal luma sampling. Copyright (c) 2017-2019 Advanced Micro Devices, Inc. See
 
 - One column: connection status, the height line (HMD + offset = game height) with its offset slider, the Default FoV switch (and the two FoV sliders when it is off),
   two switches (Proximity chaperone, Auto-connect) and Enter. No settings that duplicate the PC's.
+- **Proximity chaperone** defaults to off. During streaming it highlights nearby detected surfaces in cyan. It estimates
+  the torso 85 cm below the headset and warns within 30 cm of that point or 20 cm of a tracked controller grip.
+  Close grips can also trigger a short pulse on the corresponding controller. The game height offset has no effect.
+  It needs World Sensing and can miss untracked surfaces. It skips floors, ceilings, windows and the occupied seat once
+  seated mode activates. Switching it off stops proximity checks and pulses. Room tracking still supports the wireframe.
 - Auto-connect enters the stream as soon as the streamer connects.
 - App name and icon: AirFrameXR.
 

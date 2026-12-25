@@ -104,6 +104,9 @@ final class OutgoingWorker {
     }
 }
 
+// Readers outside the render loop use the active stream's rate for decoder thresholds.
+var refreshRate: Float { EventHandler.shared.currentStream?.refreshRate ?? defaultRefreshRate }
+
 class EventHandler: ObservableObject {
     static let shared = EventHandler()
 
@@ -113,7 +116,14 @@ class EventHandler: ObservableObject {
     var eventsWatchThread : Thread?
         
     var alvrInitialized = false
-    var streamingActive = false
+    // Protected by frameQueueLock, alongside the decoder format and queued frames.
+    private var activeStream: StreamSettings?
+    var currentStream: StreamSettings? {
+        objc_sync_enter(frameQueueLock)
+        defer { objc_sync_exit(frameQueueLock) }
+        return activeStream
+    }
+    var streamingActive: Bool { currentStream != nil }
     /// Set by the UI: leave the immersive space and show the Entry window (the link has been gone for a while).
     var onLeaveStream: (() -> Void)? = nil
     /// Seconds without a stream (client_core ended it: dead link, streamer gone) before the client leaves the immersive space for the
@@ -141,7 +151,12 @@ class EventHandler: ObservableObject {
     
     var inputRunning = false
     var vtDecompressionSession:VTDecompressionSession? = nil
-    var videoFormat:CMFormatDescription? = nil
+    private var videoFormat: CMFormatDescription?
+    func videoFormatForDisplay(for stream: StreamSettings?) -> CMFormatDescription? {
+        objc_sync_enter(frameQueueLock)
+        defer { objc_sync_exit(frameQueueLock) }
+        return stream === activeStream ? videoFormat : nil
+    }
     var currentCodec: Int = -1
     var av1InstantiatedForReal = false
     var frameQueueLock = NSObject()
@@ -167,26 +182,35 @@ class EventHandler: ObservableObject {
     #endif
     private var tickDropsReported = 0
 
-    // The headset's own render cost over the same window (2.1.1, with the render quality at its ceiling): GPU time of each streamed frame's
-    // command buffer and how many finished after their presentation time. Written from Metal's completion handlers, read by the render thread.
-    private let renderStatsLock = NSLock()
-    private var renderCount = 0, renderLate = 0
-    private var renderGpuSum = 0.0, renderGpuMax = 0.0
-    private var renderWindows = 0   // tick windows sent in this stream (render thread)
+    // Completion handlers report GPU timestamps. A delayed callback does not make a frame late.
+    private struct RenderStats {
+        var count = 0, pastDeadline = 0, late = 0
+        var gpuSum = 0.0, gpuMax = 0.0
+        var gpuMean: Double { count > 0 ? gpuSum / Double(count) : 0 }
+    }
 
-    func recordRender(gpuMs: Double, late: Bool) {
+    private let renderStatsLock = NSLock()
+    private var renderStats = RenderStats()
+    private var renderWindows = 0
+
+    func recordRender(start: Double, end: Double, deadline: Double, presentation: Double) {
+        guard start > 0, end.isFinite, end > start else { return }
+        let gpuMs = (end - start) * 1000
         renderStatsLock.lock()
-        renderCount += 1
-        if late { renderLate += 1 }
-        if gpuMs > 0 && gpuMs < 1000 { renderGpuSum += gpuMs; renderGpuMax = max(renderGpuMax, gpuMs) }
+        renderStats.count += 1
+        renderStats.gpuSum += gpuMs
+        renderStats.gpuMax = max(renderStats.gpuMax, gpuMs)
+        if end > deadline { renderStats.pastDeadline += 1 }
+        if end > presentation { renderStats.late += 1 }
         renderStatsLock.unlock()
     }
 
-    /// (frames, finished late, mean GPU ms, max GPU ms) since the last call, and a new window
-    private func takeRenderStats() -> (Int, Int, Double, Double) {
+    private func takeRenderStats() -> RenderStats {
         renderStatsLock.lock()
-        defer { renderCount = 0; renderLate = 0; renderGpuSum = 0; renderGpuMax = 0; renderStatsLock.unlock() }
-        return (renderCount, renderLate, renderCount > 0 ? renderGpuSum / Double(renderCount) : 0, renderGpuMax)
+        let snapshot = renderStats
+        renderStats = RenderStats()
+        renderStatsLock.unlock()
+        return snapshot
     }
 
     /// Render thread, once per tick after the pick: sends the window when 10 s have passed.
@@ -210,16 +234,16 @@ class EventHandler: ObservableObject {
         #endif
         objc_sync_exit(frameQueueLock)
         // the render cost rides in the same line (a streamer that does not know the fields ignores them)
-        let (rendered, late, gpuMean, gpuMax) = takeRenderStats()
-        let line = String(format: "va_ticks {\"v\":1,\"client\":\"visionos\",\"t\":%.2f,\"ticks\":%d,\"fresh\":%d,\"resubmit\":%d,\"reprojected\":%d,\"none\":%d,\"drops\":%d,\"gpu_mean_ms\":%.2f,\"gpu_max_ms\":%.2f,\"late\":%d}",
-                          dt, ticks, tickFresh, tickResubmit, tickReprojected, tickNone, drops - tickDropsReported, gpuMean, gpuMax, late)
+        let gpu = takeRenderStats()
+        let line = String(format: "va_ticks {\"v\":1,\"client\":\"visionos\",\"t\":%.2f,\"ticks\":%d,\"fresh\":%d,\"resubmit\":%d,\"reprojected\":%d,\"none\":%d,\"drops\":%d,\"gpu_mean_ms\":%.2f,\"gpu_max_ms\":%.2f,\"gpu_samples\":%d,\"gpu_past_deadline\":%d,\"late\":%d}",
+                          dt, ticks, tickFresh, tickResubmit, tickReprojected, tickNone, drops - tickDropsReported,
+                          gpu.gpuMean, gpu.gpuMax, gpu.count, gpu.pastDeadline, gpu.late)
         tickDropsReported = drops
-        // and in a line of its own, which the streamer's log shows as it is: once about 30 s into the stream, and in any window where a frame
-        // finished after its presentation time (not every 10 s: the client forwards only error-level lines)
+        // The host summarizes va_ticks without its GPU fields. Report a steady-state sample and overruns separately.
         renderWindows += 1
-        if late > 0 || renderWindows == 3 {
-            streamLog(String(format: "headset render (%.0f s): %d frames, GPU mean %.2f ms, max %.2f ms, %d finished after their presentation time",
-                             dt, rendered, gpuMean, gpuMax, late))
+        if gpu.count > 0 && (gpu.pastDeadline > 0 || gpu.late > 0 || renderWindows == 3) {
+            streamLog(String(format: "headset render (%.0f s): %d frames, GPU mean %.2f ms, max %.2f ms, %d past rendering deadline, %d past presentation",
+                             dt, gpu.count, gpu.gpuMean, gpu.gpuMax, gpu.pastDeadline, gpu.late))
         }
         #if AIRFRAMEXR_TELEMETRY
         streamLog("policy window \(dt)s retained_real=\(saved)")
@@ -249,12 +273,10 @@ class EventHandler: ObservableObject {
     var framesSinceLastIDR:Int = 0
     var framesSinceLastDecode:Int = 0
 
-    var streamEvent: AlvrEvent? = nil
-    
     var framesRendered:Int = 0
     var totalFramesRendered:Int = 0
-    var eventHeartbeat:Int = 0
-    var lastEventHeartbeat:Int = -1
+    private let heartbeatLock = NSLock()
+    private var eventHeartbeat = 0
     
     var timeLastSentPeriodicUpdatedValues: Double = 0.0
     var timeLastSentMdnsBroadcast: Double = 0.0
@@ -265,7 +287,6 @@ class EventHandler: ObservableObject {
     var timeLastNalArrived: Double = 0.0
     var timeLastFrameSent: Double = 0.0
     var timeLastFrameDecoded: Double = 0.0
-    var numberOfEventThreadRestarts: Int = 0
     var mdnsListener: NWListener? = nil
     var mdnsListenerRegistered = false
     
@@ -274,13 +295,9 @@ class EventHandler: ObservableObject {
     var lastStutterTime = 0.0
     var audioIsOff = false
     var needsEncoderReset = true
-    /// The encoding gamma the app asks the streamer for at the handshake (ALVR uses it unless the server overrides it; the app then decodes with whatever was negotiated, `encodingGamma`).
+    /// The encoding gamma the app asks the streamer for at the handshake (ALVR uses it unless the server overrides it; the app then decodes with whatever was negotiated, `encoding_gamma`).
     /// 1.2 is the value AVP users report as the best (1.5 up to 1.3.5); the PC side keeps its own display gamma on top, independent of this one.
     static let preferredEncodingGamma: Float = 1.2
-    var encodingGamma: Float = 1.0
-    /// The rate the streamer negotiated for this stream (`refresh_rate_hint` of the StreamingStarted event). Becomes `refreshRate` unless the
-    /// app's Stream FPS setting names a number (VideoHandler.applyRefreshRate then asks the display for 100 Hz when this is 90). nil before the first stream.
-    var negotiatedRefreshRate: Float? = nil
 
     /// The client's stream rate: a number in the Stream FPS setting wins, then the negotiated rate, then the device default.
     static func effectiveRefreshRate(setting: String, negotiated: Float?, deviceDefault: Float) -> Float {
@@ -288,7 +305,7 @@ class EventHandler: ObservableObject {
         if let r = negotiated, r >= 24, r <= 240 { return r }
         return deviceDefault
     }
-    var enableHdr = false
+    var enableHdr: Bool { currentStream?.start.enable_hdr ?? false }
     
     init() {}
     
@@ -344,10 +361,10 @@ class EventHandler: ObservableObject {
     // Stops the EventHandler thread stream.
     func stop() {
         print("EventHandler.Stop")
-        streamingActive = false
         // The decoder, the frame queue and the last shown frame are read by client_core's video thread (handleNals) and
         // the render thread while this runs (stream stop / restart): clear them under the lock those threads take.
         objc_sync_enter(frameQueueLock)
+        activeStream = nil
         vtDecompressionSession = nil
         videoFormat = nil
         decoderConfigBytes = nil
@@ -516,30 +533,21 @@ class EventHandler: ObservableObject {
         timeLastSentPeriodicUpdatedValues = CACurrentMediaTime()
     }
     
-    // Make sure the event thread is always running, sometimes it gets lost.
+    // Observe the event loop without starting a second poller. A single thread owns the core's settings.
     func eventsWatchdog() {
+        var lastHeartbeat = -1
         while true {
-            if eventHeartbeat == lastEventHeartbeat {
-                if (renderStarted && numberOfEventThreadRestarts > 3) || numberOfEventThreadRestarts > 10 {
-                    print("Event thread is MIA, exiting")
-                    exit(0)
-                }
-                else {
-                    print("Event thread is MIA, restarting event thread")
-                    /*eventsThread = Thread {
-                        self.handleAlvrEvents()
-                    }
-                    eventsThread?.name = "Events Thread"
-                    eventsThread?.start()
-                    numberOfEventThreadRestarts += 1*/
-                }
+            heartbeatLock.lock()
+            let heartbeat = eventHeartbeat
+            heartbeatLock.unlock()
+            if heartbeat == lastHeartbeat {
+                print("ALVR event thread has not advanced since the last watchdog check")
             }
-            
+            lastHeartbeat = heartbeat
             DispatchQueue.main.async {
                 self.exitIfBackgrounded()
             }
 
-            lastEventHeartbeat = eventHeartbeat
             for _ in 0...5 {
                 usleep(1000*1000)
             }
@@ -564,11 +572,16 @@ class EventHandler: ObservableObject {
     /// Render thread: waits up to `timeout` for a decoded frame. Everything it reads (queue, last shown frame, last
     /// submitted timestamp) is written by other threads (decoder output, command-buffer completion, stream stop), so
     /// every read happens under frameQueueLock and the last shown frame is read once.
-    func pollFrameForDisplay(timeout: Double) -> DisplayPick {
+    func pollFrameForDisplay(timeout: Double, stream: StreamSettings?) -> DisplayPick {
         let startPollTime = CACurrentMediaTime()
         while true {
             sched_yield()
             objc_sync_enter(frameQueueLock)
+            guard activeStream === stream else {
+                objc_sync_exit(frameQueueLock)
+                tickNone += 1
+                return .none
+            }
             // If visionOS skipped our last frame, let the queue fill up a bit
             if let last = lastQueuedFrame, last.timestamp != lastSubmittedTimestamp && frameQueue.count < 2 {
                 objc_sync_exit(frameQueueLock)
@@ -596,17 +609,17 @@ class EventHandler: ObservableObject {
     }
 
     /// Render thread: the frame this vsync showed (nil: none), the reference for the next pick.
-    func publishShownFrame(_ frame: QueuedFrame?) {
+    func publishShownFrame(_ frame: QueuedFrame?, stream: StreamSettings?) {
         objc_sync_enter(frameQueueLock)
-        lastQueuedFrame = frame
+        if activeStream === stream { lastQueuedFrame = frame }
         objc_sync_exit(frameQueueLock)
     }
 
     /// Command-buffer completion: true the first time a frame's timestamp is submitted (report it to the streamer then).
-    func markSubmitted(_ timestamp: UInt64) -> Bool {
+    func markSubmitted(_ timestamp: UInt64, stream: StreamSettings?) -> Bool {
         objc_sync_enter(frameQueueLock)
         defer { objc_sync_exit(frameQueueLock) }
-        if lastSubmittedTimestamp == timestamp { return false }
+        guard activeStream === stream, lastSubmittedTimestamp != timestamp else { return false }
         lastSubmittedTimestamp = timestamp
         return true
     }
@@ -979,7 +992,9 @@ class EventHandler: ObservableObject {
         currentCodec = -1
         av1InstantiatedForReal = false
         while inputRunning {
-            eventHeartbeat += 1
+            heartbeatLock.lock()
+            eventHeartbeat &+= 1
+            heartbeatLock.unlock()
             // Send periodic updated values, such as battery percentage, once every five seconds
             let currentTime = CACurrentMediaTime()
             if currentTime - timeLastSentPeriodicUpdatedValues >= 15.0 {
@@ -1062,7 +1077,6 @@ class EventHandler: ObservableObject {
                     let message = String(cString: hudMessageBuffer.baseAddress!, encoding: .utf8)!
                     if message.starts(with: "The streamer is restarting") {
                         if streamingActive {
-                            streamingActive = false
                             stop()
                             timeLastAlvrEvent = CACurrentMediaTime()
                             timeLastFrameSent = CACurrentMediaTime()
@@ -1073,20 +1087,20 @@ class EventHandler: ObservableObject {
                     print(message)
                     hudMessageBuffer.deallocate()
                 }
-                Settings.clearSettingsCache()
                 updateHostVersion()
             case ALVR_EVENT_STREAMING_STARTED.rawValue:
                 print("streaming started \(alvrEvent.STREAMING_STARTED)")
                 updateHostVersion()
-                numberOfEventThreadRestarts = 0
-                
-                encodingGamma = alvrEvent.STREAMING_STARTED.encoding_gamma
-                negotiatedRefreshRate = alvrEvent.STREAMING_STARTED.refresh_rate_hint
-                enableHdr = alvrEvent.STREAMING_STARTED.enable_hdr
+
+                // Decode outside the frame lock, then publish the negotiated values and JSON together.
+                let stream = StreamSettings(alvrEvent.STREAMING_STARTED)
+                if stream.decoded == nil { streamLog("Cannot decode server settings for this stream") }
                 streamLostSince = nil
-                if !streamingActive {
-                    streamEvent = alvrEvent
-                    streamingActive = true
+                objc_sync_enter(frameQueueLock)
+                let wasActive = activeStream != nil
+                activeStream = stream
+                objc_sync_exit(frameQueueLock)
+                if !wasActive {
                     resetEncoding()
                     framesSinceLastIDR = 0
                     framesSinceLastDecode = 0
@@ -1097,18 +1111,15 @@ class EventHandler: ObservableObject {
                 if !renderStarted {
                     WorldTracker.shared.sendFakeTracking(viewFovs: viewFovs, targetTimestamp: CACurrentMediaTime() - 1.0)
                 }
-                Settings.clearSettingsCache()
             case ALVR_EVENT_STREAMING_STOPPED.rawValue:
                 print("streaming stopped")
                 if renderStarted && streamLostSince == nil { streamLostSince = CACurrentMediaTime() }
                 if streamingActive {
-                    streamingActive = false
                     stop()
                     timeLastAlvrEvent = CACurrentMediaTime()
                     timeLastFrameSent = CACurrentMediaTime()
                     currentCodec = -1
                 }
-                Settings.clearSettingsCache()
                 clearHostVersion()
             case ALVR_EVENT_HAPTICS.rawValue:
                 //print("haptics: \(alvrEvent.HAPTICS)")
@@ -1132,10 +1143,8 @@ class EventHandler: ObservableObject {
                     WorldTracker.shared.rightHapticsAmplitude = haptics.amplitude
                 }
             case ALVR_EVENT_DECODER_CONFIG.rawValue:
-                streamingActive = true
                 currentCodec = Int(alvrEvent.DECODER_CONFIG.codec)
                 print("create decoder \(alvrEvent.DECODER_CONFIG) codec ID: \(currentCodec)")
-                Settings.clearSettingsCache()
                 updateHostVersion()
 
                 // The streamer re-sends the same config with every IDR: keep the session then. New parameter sets (the

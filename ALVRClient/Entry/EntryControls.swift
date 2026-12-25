@@ -64,7 +64,10 @@ struct EntryControls: View {
                     saveAction()
                     print("Opening Immersive Space")
                     await openImmersiveSpace(id: "MetalClient")
-                    VideoHandler.applyRefreshRate(videoFormat: EventHandler.shared.videoFormat)
+                    if let stream = eventHandler.currentStream {
+                        let format = eventHandler.videoFormatForDisplay(for: stream)
+                        VideoHandler.applyRefreshRate(videoFormat: format, stream: stream)
+                    }
                     if gStore.settings.dismissWindowOnEnter {
                         dismissWindow(id: "Entry")
                     }

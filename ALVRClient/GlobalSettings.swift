@@ -78,8 +78,26 @@ extension GlobalSettingsStore {
     GlobalSettingsStore()
 }
 
-class GlobalSettingsStore: ObservableObject {
-    @Published var settings: GlobalSettings = GlobalSettings()
+final class GlobalSettingsStore: ObservableObject {
+    static let shared = GlobalSettingsStore()
+
+    // SwiftUI owns the published value. Workers only read the last complete value,
+    // and the lock is never held while notifying subscribers or doing file I/O.
+    private let snapshotLock = NSLock()
+    private var latest = GlobalSettings()
+    @Published var settings = GlobalSettings() {
+        didSet {
+            snapshotLock.lock()
+            latest = settings
+            snapshotLock.unlock()
+        }
+    }
+
+    func snapshot() -> GlobalSettings {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return latest
+    }
     
     init() {
         try? load()

@@ -1,7 +1,7 @@
 // Protocol harness for the visionOS client: the real ALVRClient/EventHandler.swift against a scripted streamer
 // (FakeCore.swift) and a render-loop model (DisplaySim.swift). Linux, no Mac, no headset.
 //
-//   protocol_harness list
+//   protocol_harness list | settings | policy
 //   protocol_harness run <scenario> [--out DIR] [--echo]
 // Exit codes: 0 pass, 1 fail (checks), 42 the client called exit() (a finding), anything else = crash (signal).
 
@@ -422,6 +422,63 @@ func evaluate(_ sc: Scenario, lastPhaseStart: Double, end: Double) -> Verdict {
 
 let args = CommandLine.arguments
 
+if args.dropFirst().first == "settings" {
+    let eh = EventHandler.shared
+    eh.initializeAlvr()
+    eh.start()
+    func waitForStream(_ active: Bool) {
+        let limit = CACurrentMediaTime() + 5
+        while eh.streamingActive != active {
+            precondition(CACurrentMediaTime() < limit, "Timed out waiting for a stream transition")
+            usleep(100)
+        }
+    }
+    func verify(_ stream: StreamSettings) {
+        precondition(stream.decoded?.headset.controllers?.emulation_mode == String(stream.start.view_width))
+        precondition(stream.refreshRate == stream.start.refresh_rate_hint)
+    }
+
+    DispatchQueue.concurrentPerform(iterations: 5) { worker in
+        if worker != 0 {
+            for _ in 0..<20_000 {
+                if let stream = eh.currentStream { verify(stream) }
+            }
+            return
+        }
+        var previous: StreamSettings?
+        for i in 0..<100 {
+            // Repeat identical negotiations too. A late completion still belongs to the old connection.
+            let wide = (i / 2).isMultiple(of: 2)
+            var event = AlvrEvent()
+            event.STREAMING_STARTED = StreamingStarted_Body(tag: AlvrEvent_Tag(ALVR_EVENT_STREAMING_STARTED.rawValue),
+                view_width: wide ? 3424 : 960, view_height: 2048, refresh_rate_hint: wide ? 100 : 90,
+                encoding_gamma: 1.2, enable_foveated_encoding: false, enable_hdr: false)
+            FakeCore.shared.push(event)
+            waitForStream(true)
+            let stream = eh.currentStream!
+            verify(stream)
+            precondition(stream !== previous)
+            if let previous {
+                let stale = QueuedFrame(imageBuffer: CVImageBuffer(frameIndex: 1, timestamp: 7), timestamp: 7,
+                                        viewParamsValid: false, viewParams: [])
+                eh.publishShownFrame(stale, stream: previous)
+                guard case .none = eh.pollFrameForDisplay(timeout: 0, stream: stream) else {
+                    preconditionFailure("Previous stream repopulated the display queue")
+                }
+                precondition(!eh.markSubmitted(7, stream: previous))
+            }
+            precondition(eh.markSubmitted(7, stream: stream))
+            previous = stream
+            event.tag = AlvrEvent_Tag(ALVR_EVENT_STREAMING_STOPPED.rawValue)
+            FakeCore.shared.push(event)
+            waitForStream(false)
+            verify(stream)
+        }
+    }
+    Swift.print("100 stream restarts, concurrent settings reads and stale frame checks passed")
+    Glibc.exit(0)
+}
+
 if args.dropFirst().first == "policy" {
     let eh = EventHandler.shared
     let kinds: [PictureKind] = [.unknown, .real, .generated, .resend]
@@ -453,7 +510,7 @@ if args.count < 2 || args[1] == "list" {
     Glibc.exit(0)
 }
 guard args[1] == "run", args.count >= 3, let sc = scenarios.first(where: { $0.name == args[2] }) else {
-    Swift.print("usage: protocol_harness list | run <scenario> [--out DIR] [--echo]")
+    Swift.print("usage: protocol_harness list | settings | policy | run <scenario> [--out DIR] [--echo]")
     Glibc.exit(3)
 }
 let outDir = argValue("--out") ?? "."

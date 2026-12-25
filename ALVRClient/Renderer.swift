@@ -15,32 +15,9 @@ import ARKit
 import VideoToolbox
 import ObjectiveC
 
-// The 256 byte aligned size of our uniform structure
-let alignedUniformsSize = (MemoryLayout<UniformsArray>.size + 0xFF) & -0x100
-let alignedPlaneUniformSize = (MemoryLayout<PlaneUniform>.size + 0xFF) & -0x100
-
-let maxBuffersInFlight = 6
-let maxPlanesDrawn = 512
-
 enum RendererError: Error {
     case badVertexDescriptor
 }
-
-// Focal depth of the timewarp panel, ideally would be adjusted based on the depth
-// of what the user is looking at.
-let panel_depth: Float = 1
-
-// TODO(zhuowei): what's the z supposed to be?
-// x, y, z
-// u, v
-let fullscreenQuadVertices:[Float] = [-panel_depth, -panel_depth, -panel_depth,
-                                       panel_depth, -panel_depth, -panel_depth,
-                                       -panel_depth, panel_depth, -panel_depth,
-                                       panel_depth, panel_depth, -panel_depth,
-                                       0, 1,
-                                       0.5, 1,
-                                       0, 0,
-                                       0.5, 0]
 
 let hudQuadVertices: [Float] = [
     -0.5, -0.5, 0.0,
@@ -87,33 +64,43 @@ class Renderer {
     public let device: MTLDevice
     let commandQueue: MTLCommandQueue
     
-    var pipelineState: MTLRenderPipelineState
-    var depthStateAlways: MTLDepthStencilState
-    var depthStateGreater: MTLDepthStencilState
+    private let pipelineState: MTLRenderPipelineState
+    private let depthStateAlways: MTLDepthStencilState
+    private let depthStateGreater: MTLDepthStencilState
 
-    var dynamicUniformBuffer: MTLBuffer
-    var uniformBufferOffset = 0
-    var uniformBufferIndex = 0
-    var uniforms: UnsafeMutablePointer<UniformsArray>
-    
-    var dynamicPlaneUniformBuffer: MTLBuffer
-    var planeUniformBufferOffset = 0
-    var planeUniformBufferIndex = 0
-    var planeUniforms: UnsafeMutablePointer<PlaneUniform>
-
+    private let dedicatedViews: Bool
+    private let maxAmplification: Int
     let layerRenderer: LayerRenderer?
     var metalTextureCache: CVMetalTextureCache!
     let mtlVertexDescriptor: MTLVertexDescriptor
     let mtlVertexDescriptorNoUV: MTLVertexDescriptor
-    var videoFramePipelineState_YpCbCrBiPlanar: MTLRenderPipelineState!
-    var videoFramePipelineState_SecretYpCbCrFormats: MTLRenderPipelineState!
-    // The ring between the declared frame and the edge of the view (chroma key on only): see videoFrameBorderVertexShader
-    var videoBorderPipelineState_YpCbCrBiPlanar: MTLRenderPipelineState!
-    var videoBorderPipelineState_SecretYpCbCrFormats: MTLRenderPipelineState!
-    var videoBorderPipelineState: MTLRenderPipelineState? // the one matching the frame being drawn
-    var videoFrameDepthPipelineState: MTLRenderPipelineState!
-    var videoFrameDepthOnlyPipelineState: MTLRenderPipelineState!   // renderStreamingFrameDepth: no colour attachment, no fragment stage
-    var fullscreenQuadBuffer:MTLBuffer!
+    private let frameDepthPipeline: MTLRenderPipelineState
+    private let clearDepthPipeline: MTLRenderPipelineState
+    // Reverse Z. Zero outside the video quad can cause the compositor to omit the border.
+    private let backgroundDepth: Float = 1e-9
+    // Publish all four states and the clear/border policy together. A key change can arrive mid-frame.
+    private struct PipelineInputs: Equatable {
+        let stream: StreamSettings
+        let format: CMFormatDescription
+        let key: ChromaKeyParams
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.stream === rhs.stream && lhs.format === rhs.format && lhs.key == rhs.key
+        }
+    }
+
+    private struct VideoPipelines {
+        let biPlanar, packed, biPlanarBorder, packedBorder: MTLRenderPipelineState
+        let inputs: PipelineInputs
+    }
+    private struct VideoDraw {
+        let frame: MTLRenderPipelineState
+        let border: MTLRenderPipelineState?
+        let sharpen: UInt32?
+        let planes: [(CVMetalTexture, MTLTexture)]
+    }
+    private var lastVideoFormat: OSType?
+    private var readyPipelines: VideoPipelines?
     var unitVectorXYZBuffer:MTLBuffer!
     /// Steam Controller body wireframe. Built on first use rather than at init,
     /// because the overwhelmingly common case is that no Steam Controller is
@@ -139,9 +126,7 @@ class Renderer {
     }
     var hudPipelineState: MTLRenderPipelineState!
     var hudQuadBuffer: MTLBuffer!
-    var depthStateAlwaysNoWrite: MTLDepthStencilState!
-    var encodingGamma: Float = 1.0
-    var lastReconfigureTime: Double = 0.0
+    private let depthStateAlwaysNoWrite: MTLDepthStencilState
     
     var drawPlanesWithInformedColors: Bool = false
     var fadeInOverlayAlpha: Float = 0.0
@@ -158,70 +143,35 @@ class Renderer {
     var commandBufferFailures: Int = 0
     var roundTripRenderTime: Double = 0.0
     var lastRoundTripRenderTimestamp: Double = 0.0
-    var currentYuvTransform: simd_float4x4 = matrix_identity_float4x4
     
     // Was curious if it improved; it's still juddery.
     var useApplesReprojection = false
     
-    var hdrEnabled = false
-    var currentRenderColorFormat = renderColorFormatSDR
-    var currentDrawableRenderColorFormat = renderColorFormatDrawableSDR
-    
-    //
-    // Chroma keying shader vars
-    //
-    // chromaKeyParams.lerpDistRange is used to decide the amount of color to be used from either foreground or background
-    // if the current distance from pixel color to chromaKey is smaller then lerpDistRange.x we use background,
-    // if the current distance from pixel color to chromaKey is bigger then lerpDistRange.y we use foreground,
-    // else, we alpha blend them
-    // playing with this variable will decide how much the foreground and background blend together
-    // The key is the client's own, or the streamer's (see ChromaKeyParams.current)
-    var chromaKeyParams = ChromaKeyParams()
-    var chromaKeyEnabled: Bool { return chromaKeyParams.enabled }
-    
+    private let currentRenderColorFormat: MTLPixelFormat
+
     init(_ layerRenderer: LayerRenderer?) {
         self.layerRenderer = layerRenderer
-#if XCODE_BETA_26
-        if #available(visionOS 26.0, *) {
-            // the running render quality is asked once the layer runs: MetalClientSystem.applyRenderQuality
-        }
-#endif
 
-        encodingGamma = EventHandler.shared.encodingGamma
-        hdrEnabled = EventHandler.shared.enableHdr
-        if hdrEnabled {
-            currentRenderColorFormat = renderColorFormatHDR
-            currentDrawableRenderColorFormat = renderColorFormatDrawableHDR
-        }
-        else {
-            currentRenderColorFormat = renderColorFormatSDR
-            currentDrawableRenderColorFormat = renderColorFormatSDR
-        }
-        
+        currentRenderColorFormat = layerRenderer?.configuration.colorFormat ??
+            (EventHandler.shared.enableHdr ? renderColorFormatHDR : renderColorFormatSDR)
+
         self.device = layerRenderer?.device ?? MTLCreateSystemDefaultDevice()!
         self.commandQueue = self.device.makeCommandQueue()!
 
-        let uniformBufferSize = alignedUniformsSize * maxBuffersInFlight
-        self.dynamicUniformBuffer = self.device.makeBuffer(length:uniformBufferSize,
-                                                           options:[MTLResourceOptions.storageModeShared])!
-        self.dynamicUniformBuffer.label = "UniformBuffer"
-        uniforms = UnsafeMutableRawPointer(dynamicUniformBuffer.contents()).bindMemory(to:UniformsArray.self, capacity:1)
+        let dedicated = layerRenderer?.configuration.layout == .dedicated
+        let viewCount = dedicated ? 1 : (layerRenderer?.properties.viewCount ?? renderViewCount)
+        self.dedicatedViews = dedicated
+        self.maxAmplification = viewCount
 
-        let planeUniformBufferSize = alignedPlaneUniformSize * maxPlanesDrawn
-        self.dynamicPlaneUniformBuffer = self.device.makeBuffer(length:planeUniformBufferSize,
-                                                           options:[MTLResourceOptions.storageModeShared])!
-        self.dynamicPlaneUniformBuffer.label = "PlaneUniformBuffer"
-        planeUniforms = UnsafeMutableRawPointer(dynamicPlaneUniformBuffer.contents()).bindMemory(to:PlaneUniform.self, capacity:1)
-        
         mtlVertexDescriptor = Renderer.buildMetalVertexDescriptor()
         mtlVertexDescriptorNoUV = Renderer.buildMetalVertexDescriptorNoUV()
 
         do {
             pipelineState = try Renderer.buildRenderPipelineWithDevice(device: device,
                                                                        mtlVertexDescriptor: mtlVertexDescriptor,
-                                                                       colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
+                                                                       colorFormat: currentRenderColorFormat,
                                                                        depthFormat: layerRenderer?.configuration.depthFormat ?? renderDepthFormat,
-                                                                       viewCount: layerRenderer?.properties.viewCount ?? renderViewCount,
+                                                                       viewCount: viewCount,
                                                                        vertexShaderName: "vertexShader",
                                                                        fragmentShaderName: "fragmentShader")
         } catch {
@@ -230,9 +180,9 @@ class Renderer {
         do {
             hudPipelineState = try Renderer.buildRenderPipelineWithDevice(device: device,
                                                                           mtlVertexDescriptor: mtlVertexDescriptor,
-                                                                          colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
+                                                                          colorFormat: currentRenderColorFormat,
                                                                           depthFormat: layerRenderer?.configuration.depthFormat ?? renderDepthFormat,
-                                                                          viewCount: layerRenderer?.properties.viewCount ?? renderViewCount,
+                                                                          viewCount: viewCount,
                                                                           vertexShaderName: "hudVertexShader",
                                                                           fragmentShaderName: "hudFragmentShader")
         } catch {
@@ -256,9 +206,12 @@ class Renderer {
         if CVMetalTextureCacheCreate(nil, nil, self.device, nil, &metalTextureCache) != 0 {
             fatalError("CVMetalTextureCacheCreate")
         }
-        fullscreenQuadVertices.withUnsafeBytes {
-            fullscreenQuadBuffer = device.makeBuffer(bytes: $0.baseAddress!, length: $0.count)
-        }
+        let depthFormat = layerRenderer?.configuration.depthFormat ?? renderDepthFormat
+        frameDepthPipeline = try! Renderer.depthPipeline(device: device, vertex: "videoFrameVertexShader",
+                                                         colorFormat: currentRenderColorFormat, depthFormat: depthFormat, viewCount: viewCount)
+        clearDepthPipeline = try! Renderer.depthPipeline(device: device, vertex: "clearDepthVertexShader",
+                                                         colorFormat: currentRenderColorFormat, depthFormat: depthFormat, viewCount: viewCount)
+
         hudQuadVertices.withUnsafeBytes {
             hudQuadBuffer = device.makeBuffer(bytes: $0.baseAddress!, length: $0.count)
         }
@@ -267,147 +220,92 @@ class Renderer {
             unitVectorXYZBuffer = device.makeBuffer(bytes: $0.baseAddress!, length: $0.count)
         }
         
-        self.videoFrameDepthPipelineState = try! Renderer.buildRenderPipelineForVideoFrameDepthWithDevice(
-                device: self.device,
-                mtlVertexDescriptor: self.mtlVertexDescriptor,
-                colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
-                depthFormat: layerRenderer?.configuration.depthFormat ?? renderDepthFormat,
-                viewCount: layerRenderer?.properties.viewCount ?? renderViewCount
-        )
-        self.videoFrameDepthOnlyPipelineState = try! Renderer.buildRenderPipelineForVideoFrameDepthWithDevice(
-                device: self.device,
-                mtlVertexDescriptor: self.mtlVertexDescriptor,
-                colorFormat: .invalid,
-                depthFormat: layerRenderer?.configuration.depthFormat ?? renderDepthFormat,
-                viewCount: layerRenderer?.properties.viewCount ?? renderViewCount
-        )
-        
-        rebuildRenderPipelines()
-
         EventHandler.shared.handleRenderStarted()
         EventHandler.shared.renderStarted = true
     }
     
-    /// Pipeline rebuilds off the render thread, one at a time. The first frames of every stream ask for one on several
-    /// consecutive frames (views declared, gamma, YUV transform: `encodingGamma` only changes once a rebuild has run), and
-    /// each request used to start its own thread, so several rebuilds wrote the same pipeline properties at once. Now a
-    /// request while one is queued is folded into it; a request while one runs queues exactly one more.
     private let pipelineRebuildQueue = DispatchQueue(label: "Rebuild Render Pipelines", qos: .userInitiated)
     private let pipelineRebuildLock = NSLock()
-    private var pipelineRebuildQueued = false
+    private var pendingInputs: PipelineInputs?
+    private var retryAfter: Double = 0
 
-    func requestPipelineRebuild() {
+    // Only the render thread requests builds. Compile outside the lock and discard superseded work.
+    private func videoPipelinesForDisplay(stream: StreamSettings?, format: CMFormatDescription?,
+                                          settings: GlobalSettings) -> VideoPipelines? {
+        guard let stream, let decoded = stream.decoded, let format else { return nil }
+        let key = ChromaKeyParams.current(settings, passthrough: decoded.video.passthrough)
+        let inputs = PipelineInputs(stream: stream, format: format, key: key)
         pipelineRebuildLock.lock()
-        if pipelineRebuildQueued {
-            pipelineRebuildLock.unlock()
-            return
+        defer { pipelineRebuildLock.unlock() }
+        if readyPipelines?.inputs == inputs {
+            pendingInputs = nil
+            return readyPipelines
         }
-        pipelineRebuildQueued = true
+        if pendingInputs != inputs || (retryAfter > 0 && CACurrentMediaTime() >= retryAfter) {
+            pendingInputs = inputs
+            retryAfter = 0
+            pipelineRebuildQueue.async { self.rebuildRenderPipelines(inputs) }
+        }
+        // A live key change can use the previous complete key policy while it compiles.
+        guard readyPipelines?.inputs.stream === stream, readyPipelines?.inputs.format === format else { return nil }
+        return readyPipelines
+    }
+
+    private func rebuildRenderPipelines(_ inputs: PipelineInputs) {
+        pipelineRebuildLock.lock()
+        let needed = pendingInputs == inputs
         pipelineRebuildLock.unlock()
-        pipelineRebuildQueue.async {
-            self.pipelineRebuildLock.lock()
-            self.pipelineRebuildQueued = false
-            self.pipelineRebuildLock.unlock()
-            self.rebuildRenderPipelines()
+        guard needed else { return }
+        let states: VideoPipelines?
+        do {
+            states = try buildVideoPipelines(inputs)
+        } catch {
+            EventHandler.shared.streamLog("Video pipeline creation failed: \(error)")
+            states = nil
+        }
+        pipelineRebuildLock.lock()
+        defer { pipelineRebuildLock.unlock() }
+        guard pendingInputs == inputs else { return }
+        if let states {
+            readyPipelines = states
+            pendingInputs = nil
+        } else {
+            retryAfter = CACurrentMediaTime() + 1
         }
     }
 
-    func rebuildRenderPipelines() {
-        print("rebuildRenderPipelines")
+    private func buildVideoPipelines(_ inputs: PipelineInputs) throws -> VideoPipelines {
+        let start = inputs.stream.start
+        let warp = Warp(start, inputs.stream.decoded?.video.foveated_encoding)
+        var gamma = start.encoding_gamma
+        var transform = VideoHandler.getYUVTransformForVideoFormat(inputs.format)
+        let constants = MTLFunctionConstantValues()
+        constants.setWarp(warp)
+        inputs.key.setFunctionConstants(constants)
+        constants.setConstantValue(&gamma, type: .float, index: ALVRFunctionConstant.encodingGamma.rawValue)
+        constants.setConstantValue(&transform.columns.0, type: .float4, index: ALVRFunctionConstant.encodingYUVTransform0.rawValue)
+        constants.setConstantValue(&transform.columns.1, type: .float4, index: ALVRFunctionConstant.encodingYUVTransform1.rawValue)
+        constants.setConstantValue(&transform.columns.2, type: .float4, index: ALVRFunctionConstant.encodingYUVTransform2.rawValue)
+        constants.setConstantValue(&transform.columns.3, type: .float4, index: ALVRFunctionConstant.encodingYUVTransform3.rawValue)
 
-        encodingGamma = EventHandler.shared.encodingGamma
-        hdrEnabled = EventHandler.shared.enableHdr
-        if hdrEnabled {
-            currentRenderColorFormat = renderColorFormatHDR
-            currentDrawableRenderColorFormat = renderColorFormatDrawableHDR
-        }
-        else {
-            currentRenderColorFormat = renderColorFormatSDR
-            currentDrawableRenderColorFormat = renderColorFormatSDR
-        }
-
-        // Everything below builds the *video frame* pipelines, and both of its
-        // inputs only exist once a streamer has told us about the stream:
-        // `settings` comes from the session config, and `streamEvent` from
-        // STREAMING_STARTED. The renderer can legitimately be running before
-        // either arrives — the offline input debug space brings it up with no
-        // server at all — so this is a normal state, not a failure.
-        //
-        // Nothing is lost by deferring: there are no video frames to draw yet,
-        // the pipeline states are implicitly-unwrapped optionals that stay nil
-        // until used, and the first IPD report after streaming goes active
-        // re-enters this function (see the `lastIpd == -1` branch in
-        // renderFrame) and builds them for real.
-        guard let settings = Settings.getAlvrSettings(),
-              let streamEvent = EventHandler.shared.streamEvent else {
-            print("rebuildRenderPipelines: no stream yet, deferring video pipelines")
-            return
+        let library = device.makeDefaultLibrary()!
+        func build(_ variant: String, border: Bool = false) throws -> MTLRenderPipelineState {
+            let prefix = border ? "videoFrameBorder" : "videoFrame"
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.label = prefix + "_" + variant
+            descriptor.vertexFunction = library.makeFunction(name: prefix + "VertexShader")
+            descriptor.fragmentFunction = try library.makeFunction(name: prefix + "FragmentShader_" + variant,
+                                                                     constantValues: constants)
+            descriptor.colorAttachments[0].pixelFormat = currentRenderColorFormat
+            descriptor.depthAttachmentPixelFormat = layerRenderer?.configuration.depthFormat ?? renderDepthFormat
+            descriptor.maxVertexAmplificationCount = maxAmplification
+            return try device.makeRenderPipelineState(descriptor: descriptor)
         }
 
-        let warp = Warp(streamEvent.STREAMING_STARTED, settings.video.foveated_encoding)
-        videoFramePipelineState_YpCbCrBiPlanar = try! buildRenderPipelineForVideoFrameWithDevice(
-                            device: device,
-                            mtlVertexDescriptor: mtlVertexDescriptor,
-                            colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
-                            viewCount: layerRenderer?.properties.viewCount ?? renderViewCount,
-                            warp: warp,
-                            variantName: "YpCbCrBiPlanar"
-        )
-        videoFramePipelineState_SecretYpCbCrFormats = try! buildRenderPipelineForVideoFrameWithDevice(
-                            device: device,
-                            mtlVertexDescriptor: mtlVertexDescriptor,
-                            colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
-                            viewCount: layerRenderer?.properties.viewCount ?? renderViewCount,
-                            warp: warp,
-                            variantName: "SecretYpCbCrFormats"
-        )
-        videoBorderPipelineState_YpCbCrBiPlanar = try! buildRenderPipelineForVideoFrameWithDevice(
-                            device: device,
-                            mtlVertexDescriptor: mtlVertexDescriptor,
-                            colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
-                            viewCount: layerRenderer?.properties.viewCount ?? renderViewCount,
-                            warp: warp,
-                            variantName: "YpCbCrBiPlanar",
-                            vertexName: "videoFrameBorderVertexShader",
-                            fragmentPrefix: "videoFrameBorderFragmentShader_"
-        )
-        videoBorderPipelineState_SecretYpCbCrFormats = try! buildRenderPipelineForVideoFrameWithDevice(
-                            device: device,
-                            mtlVertexDescriptor: mtlVertexDescriptor,
-                            colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
-                            viewCount: layerRenderer?.properties.viewCount ?? renderViewCount,
-                            warp: warp,
-                            variantName: "SecretYpCbCrFormats",
-                            vertexName: "videoFrameBorderVertexShader",
-                            fragmentPrefix: "videoFrameBorderFragmentShader_"
-        )
-        
-        do {
-            pipelineState = try Renderer.buildRenderPipelineWithDevice(device: device,
-                                                                       mtlVertexDescriptor: mtlVertexDescriptor,
-                                                                       colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
-                                                                       depthFormat: layerRenderer?.configuration.depthFormat ?? renderDepthFormat,
-                                                                       viewCount: layerRenderer?.properties.viewCount ?? renderViewCount,
-                                                                       vertexShaderName: "vertexShader",
-                                                                       fragmentShaderName: "fragmentShader")
-        } catch {
-            fatalError("Unable to compile render pipeline state.  Error info: \(error)")
-        }
-        
-        self.videoFrameDepthPipelineState = try! Renderer.buildRenderPipelineForVideoFrameDepthWithDevice(
-                device: self.device,
-                mtlVertexDescriptor: self.mtlVertexDescriptor,
-                colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
-                depthFormat: layerRenderer?.configuration.depthFormat ?? renderDepthFormat,
-                viewCount: layerRenderer?.properties.viewCount ?? renderViewCount
-        )
-        self.videoFrameDepthOnlyPipelineState = try! Renderer.buildRenderPipelineForVideoFrameDepthWithDevice(
-                device: self.device,
-                mtlVertexDescriptor: self.mtlVertexDescriptor,
-                colorFormat: .invalid,
-                depthFormat: layerRenderer?.configuration.depthFormat ?? renderDepthFormat,
-                viewCount: layerRenderer?.properties.viewCount ?? renderViewCount
-        )
+        return try VideoPipelines(biPlanar: build("YpCbCrBiPlanar"), packed: build("SecretYpCbCrFormats"),
+                                  biPlanarBorder: build("YpCbCrBiPlanar", border: true),
+                                  packedBorder: build("SecretYpCbCrFormats", border: true),
+                                  inputs: inputs)
     }
 
     // Vertex descriptor with float3 position and float2 UVs
@@ -505,8 +403,8 @@ class Renderer {
         let library = device.makeDefaultLibrary()
         
         let fragmentConstants = MTLFunctionConstantValues()
-        let settings = ALVRClientApp.gStore.settings
-        chromaKeyParams = ChromaKeyParams.current(settings)
+        let settings = GlobalSettingsStore.shared.snapshot()
+        let chromaKeyParams = ChromaKeyParams.current(settings, passthrough: EventHandler.shared.currentStream?.decoded?.video.passthrough)
 
         var mutVrrScreenSize = simd_float2(Float(vrrScreenSize?.width ?? 1), Float(vrrScreenSize?.height ?? 1))
         var mutVrrPhysSize = simd_float2(Float(vrrPhysSize?.width ?? 1), Float(vrrPhysSize?.height ?? 1))
@@ -531,98 +429,20 @@ class Renderer {
         return try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
     }
     
-    // Depth-only renderer, for correcting after overlay render just so Apple's compositor isn't annoying about it
-    class func buildRenderPipelineForVideoFrameDepthWithDevice(device: MTLDevice,
-                                                          mtlVertexDescriptor: MTLVertexDescriptor,
-                                                          colorFormat: MTLPixelFormat,
-                                                          depthFormat: MTLPixelFormat,
-                                                          viewCount: Int) throws -> MTLRenderPipelineState {
-        /// Build a render state pipeline object
-
-        let library = device.makeDefaultLibrary()
-
-        let vertexFunction = library?.makeFunction(name: "videoFrameVertexShader")
-        // colorFormat .invalid: depth only, no colour attachment and no fragment stage (the depth is the quad's vertex position)
-        let fragmentFunction = colorFormat == .invalid ? nil : library?.makeFunction(name: "videoFrameDepthFragmentShader")
-
-        let pipelineDescriptor = MTLRenderPipelineDescriptor()
-        pipelineDescriptor.label = "VideoFrameDepthRenderPipeline"
-        pipelineDescriptor.vertexFunction = vertexFunction
-        pipelineDescriptor.fragmentFunction = fragmentFunction
-        //pipelineDescriptor.vertexDescriptor = mtlVertexDescriptor
-
-        pipelineDescriptor.colorAttachments[0].pixelFormat = colorFormat
-        pipelineDescriptor.depthAttachmentPixelFormat = depthFormat
-
-        pipelineDescriptor.maxVertexAmplificationCount = viewCount
-        
-        return try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
-    }
-    
-    // Video frame renderer, incl my own YCbCr stage and/or Apple's 48 private YCbCr texture formats.
-    func buildRenderPipelineForVideoFrameWithDevice(device: MTLDevice,
-                                                          mtlVertexDescriptor: MTLVertexDescriptor,
-                                                          colorFormat: MTLPixelFormat,
-                                                          viewCount: Int,
-                                                          warp: Warp?,
-                                                          variantName: String,
-                                                          vertexName: String = "videoFrameVertexShader",
-                                                          fragmentPrefix: String = "videoFrameFragmentShader_") throws -> MTLRenderPipelineState {
-        
-
-        let library = device.makeDefaultLibrary()
-        let vertexFunction = library?.makeFunction(name: vertexName)
-        let fragmentConstants = MTLFunctionConstantValues()
-        fragmentConstants.setWarp(warp)
-        
-        let settings = ALVRClientApp.gStore.settings
-        chromaKeyParams = ChromaKeyParams.current(settings)
-
-        chromaKeyParams.setFunctionConstants(fragmentConstants)
-        fragmentConstants.setConstantValue(&encodingGamma, type: .float, index: ALVRFunctionConstant.encodingGamma.rawValue)
-        fragmentConstants.setConstantValue(&currentYuvTransform.columns.0, type: .float4, index: ALVRFunctionConstant.encodingYUVTransform0.rawValue)
-        fragmentConstants.setConstantValue(&currentYuvTransform.columns.1, type: .float4, index: ALVRFunctionConstant.encodingYUVTransform1.rawValue)
-        fragmentConstants.setConstantValue(&currentYuvTransform.columns.2, type: .float4, index: ALVRFunctionConstant.encodingYUVTransform2.rawValue)
-        fragmentConstants.setConstantValue(&currentYuvTransform.columns.3, type: .float4, index: ALVRFunctionConstant.encodingYUVTransform3.rawValue)
-        
-        let fragmentFunction = try library?.makeFunction(name: fragmentPrefix + variantName, constantValues: fragmentConstants)
-
-        let pipelineDescriptor = MTLRenderPipelineDescriptor()
-        pipelineDescriptor.label = "VideoFrameRenderPipeline_" + variantName
-        pipelineDescriptor.vertexFunction = vertexFunction
-        pipelineDescriptor.fragmentFunction = fragmentFunction
-        //pipelineDescriptor.vertexDescriptor = mtlVertexDescriptor
-
-        pipelineDescriptor.colorAttachments[0].pixelFormat = colorFormat
-
-        pipelineDescriptor.maxVertexAmplificationCount = viewCount
-        
-        return try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
+    // Both depth draws run inside the colour pass. Match its formats, but never touch colour.
+    private static func depthPipeline(device: MTLDevice, vertex: String, colorFormat: MTLPixelFormat,
+                                      depthFormat: MTLPixelFormat, viewCount: Int) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.label = "Depth: " + vertex
+        descriptor.vertexFunction = device.makeDefaultLibrary()?.makeFunction(name: vertex)
+        descriptor.colorAttachments[0].pixelFormat = colorFormat
+        descriptor.colorAttachments[0].writeMask = []
+        descriptor.depthAttachmentPixelFormat = depthFormat
+        descriptor.maxVertexAmplificationCount = viewCount
+        return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
-    // Advances the uniform buffer for the next frame, values can be written to `uniforms`
-    // after this is called.
-    private func updateDynamicBufferState() {
-        /// Update the state of our uniform buffers before rendering
-
-        uniformBufferIndex = (uniformBufferIndex + 1) % maxBuffersInFlight
-        uniformBufferOffset = alignedUniformsSize * uniformBufferIndex
-        uniforms = UnsafeMutableRawPointer(dynamicUniformBuffer.contents() + uniformBufferOffset).bindMemory(to:UniformsArray.self, capacity:1)
-    }
-    
-    // Advances the Plane uniform buffer, values can be written to `planeUniforms`
-    // after this is called.
-    private func selectNextPlaneUniformBuffer() {
-        /// Update the state of our uniform buffers before rendering
-
-        planeUniformBufferIndex = (planeUniformBufferIndex + 1) % maxPlanesDrawn
-        planeUniformBufferOffset = alignedPlaneUniformSize * planeUniformBufferIndex
-        planeUniforms = UnsafeMutableRawPointer(dynamicPlaneUniformBuffer.contents() + planeUniformBufferOffset).bindMemory(to:PlaneUniform.self, capacity:1)
-    }
-
-    // Writes FOV/tangents/etc information to the uniform buffer.
-    private func updateGameStateForVideoFrame(_ whichIdx: Int, drawable: LayerRenderer.Drawable?, viewTransforms: [simd_float4x4], sentViewTangents: [simd_float4], realViewTangents: [simd_float4], nearZ: Double, farZ: Double, framePose: simd_float4x4, simdDeviceAnchor: simd_float4x4) {
-        let settings = ALVRClientApp.gStore.settings
+    private func makeViewUniforms(drawable: LayerRenderer.Drawable?, viewTransforms: [simd_float4x4], sentViewTangents: [simd_float4], realViewTangents: [simd_float4], nearZ: Double, farZ: Double, framePose: simd_float4x4, simdDeviceAnchor: simd_float4x4) -> UniformsArray {
         func uniforms(forViewIndex viewIndex: Int) -> Uniforms {
             let realTangents = realViewTangents[viewIndex]
             let sentTangents = sentViewTangents[viewIndex]
@@ -661,33 +481,14 @@ class Renderer {
             return Uniforms(projectionMatrix: projection, modelViewMatrixFrame: viewMatrixFrame, modelViewMatrix: viewMatrix, tangents: sentTangents)
         }
         
-        self.uniforms[0].uniforms.0 = uniforms(forViewIndex: 0)
+        var result = UniformsArray()
+        result.uniforms.0 = uniforms(forViewIndex: 0)
         if viewTransforms.count > 1 {
-            self.uniforms[0].uniforms.1 = uniforms(forViewIndex: 1)
+            result.uniforms.1 = uniforms(forViewIndex: 1)
         }
+        return result
     }
-    
-    // Checks if eye tracking was secretly added, maybe, hard to know really.
-    func checkEyes(drawable: LayerRenderer.Drawable) {
-        print("begin -----")
-        print(drawable.colorTextures.first?.width as Any, drawable.colorTextures.first?.height as Any)
-        //print(drawable.views[0].transform - EventHandler.shared.viewTransforms[0])
-        //print(drawable.views[1].transform - EventHandler.shared.viewTransforms[1])
-        if let vrr = drawable.rasterizationRateMaps.first {
-            let eyeCenterX = Float(vrr.screenSize.width) / 2.0
-            let eyeCenterY = Float(vrr.screenSize.height) / 2.0
-            let physSizeL = vrr.physicalSize(layer: 0)
-            let physCoordsL = vrr.physicalCoordinates(screenCoordinates: MTLCoordinate2D(x: eyeCenterX, y: eyeCenterY), layer: 0)
-            
-            let physSizeR = vrr.physicalSize(layer: 1)
-            let physCoordsR = vrr.physicalCoordinates(screenCoordinates: MTLCoordinate2D(x: eyeCenterX, y: eyeCenterY), layer: 1)
-            
-            print(physSizeL, physSizeR, vrr.screenSize.width, vrr.screenSize.height, ":::", Float(physCoordsL.x) / Float(physSizeL.width), Float(physCoordsL.y) / Float(physSizeL.height), ":::", Float(physCoordsR.x) / Float(physSizeR.width), Float(physCoordsR.y) / Float(physSizeR.height))
-        }
-        
-        print("end -------")
-    }
-    
+
     // Adjust view transforms for debugging various issues.
     func fixTransform(_ transform: simd_float4x4) -> simd_float4x4 {
         //var out = matrix_identity_float4x4
@@ -711,8 +512,12 @@ class Renderer {
     /// One line when the drawable's physical size changes (the render quality ramps over a short time after it is set), at most 20 per run:
     /// says which quality the frames are really drawn at.
     private func logDrawableSize(_ drawable: LayerRenderer.Drawable) {
-        guard drawableSizeLogs < 20, let map = drawable.rasterizationRateMaps.first else { return }
-        let p = map.physicalSize(layer: 0)
+        guard drawableSizeLogs < 20, let view = drawable.views.first else { return }
+        let texture = dedicatedViews ? view.textureMap.textureIndex : 0
+        let maps = drawable.rasterizationRateMaps
+        guard maps.indices.contains(texture) else { return }
+        let map = maps[texture]
+        let p = map.physicalSize(layer: dedicatedViews ? 0 : view.textureMap.sliceIndex)
         if p.width == loggedPhysicalSize.width && p.height == loggedPhysicalSize.height { return }
         loggedPhysicalSize = p
         drawableSizeLogs += 1
@@ -724,7 +529,9 @@ class Renderer {
         /// Per frame updates hare
         EventHandler.shared.framesRendered += 1
         EventHandler.shared.totalFramesRendered += 1
-        var streamingActiveForFrame = EventHandler.shared.streamingActive
+        let stream = EventHandler.shared.currentStream
+        let refreshRate = stream?.refreshRate ?? defaultRefreshRate
+        var streamingActiveForFrame = stream != nil
         var isReprojected = false
         
         var queuedFrame:QueuedFrame? = nil
@@ -742,7 +549,7 @@ class Renderer {
 
         // Locked pick (EventHandler.pollFrameForDisplay): the stream stop clears the last frame from the events thread. The wait for a late
         // frame is 8 ms (stock 5): measured on the headset 2026-11-10, +1.1 points of new frames and fewer reprojected ticks.
-        switch EventHandler.shared.pollFrameForDisplay(timeout: 0.008) {
+        switch EventHandler.shared.pollFrameForDisplay(timeout: 0.008, stream: stream) {
         case .resubmit(let f):
             queuedFrame = f
             EventHandler.shared.framesRendered -= 1
@@ -771,7 +578,7 @@ class Renderer {
                 EventHandler.shared.streamLog("Metal gave no command buffer: frame skipped (reported once)")
             }
             if queuedFrame != nil {
-                EventHandler.shared.publishShownFrame(queuedFrame)
+                EventHandler.shared.publishShownFrame(queuedFrame, stream: stream)
             }
             return
         }
@@ -785,7 +592,7 @@ class Renderer {
             drawables = frame.queryDrawables()
             if drawables.isEmpty {
                 if queuedFrame != nil {
-                    EventHandler.shared.publishShownFrame(queuedFrame)
+                    EventHandler.shared.publishShownFrame(queuedFrame, stream: stream)
                 }
                 return
             }
@@ -795,7 +602,7 @@ class Renderer {
         else {
             guard let _drawable = frame.queryDrawable() else {
                 if queuedFrame != nil {
-                    EventHandler.shared.publishShownFrame(queuedFrame)
+                    EventHandler.shared.publishShownFrame(queuedFrame, stream: stream)
                 }
                 return
             }
@@ -805,7 +612,7 @@ class Renderer {
 #else
         guard let _drawable = frame.queryDrawable() else {
             if queuedFrame != nil {
-                EventHandler.shared.publishShownFrame(queuedFrame)
+                EventHandler.shared.publishShownFrame(queuedFrame, stream: stream)
             }
             return
         }
@@ -821,8 +628,10 @@ class Renderer {
             queuedFrame = QueuedFrame(pictureKind: queuedFrame!.pictureKind, imageBuffer: queuedFrame!.imageBuffer, timestamp: queuedFrame!.timestamp, viewParamsValid: true, viewParams: [nalViewsPtr[0], nalViewsPtr[1]])
         }
 
+        let displayFormat = EventHandler.shared.videoFormatForDisplay(for: stream)
+        let settings = GlobalSettingsStore.shared.snapshot()
+        let pipelines = videoPipelinesForDisplay(stream: stream, format: displayFormat, settings: settings)
         if EventHandler.shared.alvrInitialized && streamingActiveForFrame {
-            let settings = ALVRClientApp.gStore.settings
             var ipd = mainDrawable.views.count > 1 ? simd_length(mainDrawable.views[0].transform.columns.3 - mainDrawable.views[1].transform.columns.3) : 0.063
 #if targetEnvironment(simulator)
             ipd = 0.063
@@ -847,16 +656,13 @@ class Renderer {
                 else {
                     print("IPD is", ipd)
                     EventHandler.shared.framesRendered = 0
-                    lastReconfigureTime = CACurrentMediaTime()
-                    
-                    requestPipelineRebuild()
                 }
                 
                 // TODO: Fix tangents to fill entire FoV if canting ever becomes more intense like PFD was
                 let tangentsLeft = mainDrawable.gimmeTangents(viewIndex: 0)
-                let tangentsRight = mainDrawable.gimmeTangents(viewIndex: 1)
+                let tangentsRight = mainDrawable.views.count > 1 ? mainDrawable.gimmeTangents(viewIndex: 1) : tangentsLeft
                 let transformLeft = mainDrawable.views[0].transform
-                let transformRight = mainDrawable.views[1].transform
+                let transformRight = mainDrawable.views.count > 1 ? mainDrawable.views[1].transform : transformLeft
                 // Declare the frustum the compositor asks for, per eye, as the stock app does at FoV Scale 1. The lens window depends on the
                 // wearer's fit and no visionOS API reports it (the render-context stencil mask covers the whole texture in full immersion),
                 // so the client never cuts: an uncalibrated wearer sees the whole panel. Tightening is the streamer's (the wearer's calibrated
@@ -892,33 +698,8 @@ class Renderer {
                 
                 WorldTracker.shared.sendViewParams(viewTransforms:  EventHandler.shared.viewTransforms, viewFovs: EventHandler.shared.viewFovs)
             }
-            
-            var needsPipelineRebuild = false
-            if EventHandler.shared.encodingGamma != encodingGamma {
-                needsPipelineRebuild = true
-            }
-            
-            if CACurrentMediaTime() - lastReconfigureTime > 1.0 && chromaKeyParams.wantsRebuild(for: settings) {
-                lastReconfigureTime = CACurrentMediaTime()
-                needsPipelineRebuild = true
-            }
-            
-            if let videoFormat = EventHandler.shared.videoFormat {
-                let nextYuvTransform = VideoHandler.getYUVTransformForVideoFormat(videoFormat)
-                if nextYuvTransform != currentYuvTransform {
-                    needsPipelineRebuild = true
-                }
-                currentYuvTransform = nextYuvTransform
-            }
-            
-            if needsPipelineRebuild {
-                lastReconfigureTime = CACurrentMediaTime()
-                requestPipelineRebuild()
-            }
         }
-        
-        //checkEyes(drawable: mainDrawable)
-        
+
         objc_sync_enter(EventHandler.shared.frameQueueLock)
         EventHandler.shared.framesSinceLastDecode += 1
         objc_sync_exit(EventHandler.shared.frameQueueLock)
@@ -945,7 +726,7 @@ class Renderer {
             let reportedTargetTimestamp = vsyncTime
             var anchorTimestamp = vsyncTime// + (Double(min(alvr_get_head_prediction_offset_ns(), WorldTracker.maxPrediction)) / Double(NSEC_PER_SEC))//LayerRenderer.Clock.Instant.epoch.duration(to: mainDrawable.frameTiming.trackableAnchorTime).timeInterval
 
-            if !ALVRClientApp.gStore.settings.targetHandsAtRoundtripLatency {
+            if !settings.targetHandsAtRoundtripLatency {
                 if #available(visionOS 2.0, *) {
                     anchorTimestamp = LayerRenderer.Clock.Instant.epoch.duration(to: mainDrawable.frameTiming.trackableAnchorTime).timeInterval
                 }
@@ -971,28 +752,8 @@ class Renderer {
         
         let deviceAnchor = WorldTracker.shared.worldTracking.queryDeviceAnchor(atTimestamp: vsyncTime)
         
-        let timedRender = renderingStreaming
-        commandBuffer.addCompletedHandler { (_ commandBuffer)-> Swift.Void in
-            if timedRender {
-                let doneNs = UInt64(CACurrentMediaTime() * Double(NSEC_PER_SEC))
-                EventHandler.shared.recordRender(gpuMs: (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * 1000.0, late: doneNs > vsyncTimeNs)
-            }
-            if EventHandler.shared.alvrInitialized, let submitted = queuedFrame, EventHandler.shared.markSubmitted(submitted.timestamp) {
-                let currentTimeNs = UInt64(CACurrentMediaTime() * Double(NSEC_PER_SEC))
-                
-                //let currentTimeNs = UInt64(commandBuffer.gpuEndTime * Double(NSEC_PER_SEC))
-                //let actualRenderTimeNs = UInt64((commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * Double(NSEC_PER_SEC))
-                //print((commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * 1000.0)
-                
-                //print("Finished:", queuedFrame!.timestamp)
-                // A frame finished after its presentation time has no vsync queue left (0, not a wrapped ~1.8e19 ns that would
-                // pin the head-prediction average at its cap for the next statistics window)
-                alvr_report_submit(submitted.timestamp, vsyncTimeNs > currentTimeNs ? vsyncTimeNs - currentTimeNs : 0)
-            }
-        }
-
         // List of reasons to not display a frame
-        var frameIsSuitableForDisplaying = true
+        var frameIsSuitableForDisplaying = pipelines != nil
         //print(EventHandler.shared.lastIpd, WorldTracker.shared.worldTrackingAddedOriginAnchor, EventHandler.shared.framesRendered)
         if EventHandler.shared.lastIpd == -1 || EventHandler.shared.framesRendered < Int(refreshRate) {
             // Don't show frame if we haven't sent the view config and received frames
@@ -1005,12 +766,35 @@ class Renderer {
             frameIsSuitableForDisplaying = false
             print("Origin is bad, no frame")
         }
-        if EventHandler.shared.videoFormat == nil {
+        if displayFormat == nil {
             frameIsSuitableForDisplaying = false
             print("Missing video format, no frame")
         }
         
-        if !(renderingStreaming && frameIsSuitableForDisplaying && queuedFrame != nil) {
+        let videoFrame: VideoDraw?
+        if renderingStreaming, frameIsSuitableForDisplaying, let queuedFrame, let pipelines {
+            videoFrame = prepareVideo(queuedFrame, pipelines: pipelines)
+        } else {
+            videoFrame = nil
+        }
+        let deadline = LayerRenderer.Clock.Instant.epoch.duration(to: mainDrawable.frameTiming.renderingDeadline).timeInterval
+        commandBuffer.addCompletedHandler { [queuedFrame, videoFrame] buffer in
+            // Core Video requires the CVMetalTexture wrappers to live through GPU completion.
+            withExtendedLifetime(videoFrame) {}
+            if videoFrame != nil && buffer.status == .completed && EventHandler.shared.currentStream === stream {
+                EventHandler.shared.recordRender(start: buffer.gpuStartTime, end: buffer.gpuEndTime,
+                                                 deadline: deadline, presentation: vsyncTime)
+            }
+            if EventHandler.shared.alvrInitialized, let submitted = queuedFrame, EventHandler.shared.markSubmitted(submitted.timestamp, stream: stream) {
+                let currentTimeNs = UInt64(CACurrentMediaTime() * Double(NSEC_PER_SEC))
+                // A frame finished after its presentation time has no vsync queue left (0, not a wrapped ~1.8e19 ns that would
+                // pin the head-prediction average at its cap for the next statistics window)
+                alvr_report_submit(submitted.timestamp, vsyncTimeNs > currentTimeNs ? vsyncTimeNs - currentTimeNs : 0)
+            }
+        }
+
+        if videoFrame == nil {
+            reprojectedFramesInARow = 0
             // Things to do once if no frame is rendering (show the wireframe)
             if EventHandler.shared.totalFramesRendered > 300 {
                 fadeInOverlayAlpha += 0.02
@@ -1039,20 +823,21 @@ class Renderer {
             }
         }
 
-        
+        // Update proximity and haptics once per frame, even if the system requests several drawables.
+        let roomPose = deviceAnchor?.originFromAnchorTransform
+        // Room overlays follow the physical headset. The game's height offset stays in sendTracking.
+        let simdDeviceAnchor = roomPose ?? matrix_identity_float4x4
+        let trackedHead = deviceAnchor?.isTracked == true ? roomPose?.columns.3.asFloat3() : nil
+        let chaperone = updateChaperone(headPosition: videoFrame == nil ? nil : trackedHead, distance: settings.chaperoneDistanceCm)
         for drawable in drawables {
             drawable.deviceAnchor = deviceAnchor
             
-            // TODO: check layerRenderer.configuration.layout == .layered ?
-            let viewports = drawable.views.map { $0.textureMap.viewport }
-            let rasterizationRateMap = drawable.rasterizationRateMaps.first
             let viewTransforms = drawable.views.map { $0.transform }
             let sentViewTangents = drawable.views.enumerated().map { (idx, v) in EventHandler.shared.sentViewTangents[idx] }
             let realViewTangents = drawable.views.enumerated().map { (idx, v) in EventHandler.shared.realViewTangents[idx] }
             let nearZ =  Double(drawable.depthRange.y)
             let farZ = Double(drawable.depthRange.x)
-            let simdDeviceAnchor = WorldTracker.shared.floorCorrectionTransform.asFloat4x4() * (deviceAnchor?.originFromAnchorTransform ?? matrix_identity_float4x4)
-            let framePose = framePreviouslyPredictedPose ?? matrix_identity_float4x4
+            let framePose = videoFrame == nil ? simdDeviceAnchor : (framePreviouslyPredictedPose ?? matrix_identity_float4x4)
             
 #if DEBUG_ALVR_TRACKING
             WorldTracker.shared.lockDebuggables()
@@ -1067,27 +852,10 @@ class Renderer {
             
             WorldTracker.shared.unlockDebuggables()
 #endif
-            
-            if renderingStreaming && frameIsSuitableForDisplaying && queuedFrame != nil {
-                //print("render")
-                if let encoder = beginRenderStreamingFrame(0, commandBuffer: commandBuffer, renderTargetColor: drawable.colorTextures[0], renderTargetDepth: drawable.depthTextures[0], viewports: viewports, viewTransforms: viewTransforms, sentViewTangents: sentViewTangents, realViewTangents: realViewTangents, nearZ: nearZ, farZ: farZ, rasterizationRateMap: rasterizationRateMap, queuedFrame: queuedFrame, framePose: framePose, simdDeviceAnchor: simdDeviceAnchor, drawable: drawable) {
-                    renderStreamingFrame(0, commandBuffer: commandBuffer, renderEncoder: encoder, renderTargetColor: drawable.colorTextures[0], renderTargetDepth: drawable.depthTextures[0], viewports: viewports, viewTransforms: viewTransforms, sentViewTangents: sentViewTangents, realViewTangents: realViewTangents, nearZ: nearZ, farZ: farZ, rasterizationRateMap: rasterizationRateMap, framePose: framePose, simdDeviceAnchor: simdDeviceAnchor)
-                    endRenderStreamingFrame(renderEncoder: encoder)
-                }
-                renderStreamingFrameOverlays(0, commandBuffer: commandBuffer, renderTargetColor: drawable.colorTextures[0], renderTargetDepth: drawable.depthTextures[0], viewports: viewports, viewTransforms: viewTransforms, sentViewTangents: sentViewTangents, realViewTangents: realViewTangents, nearZ: nearZ, farZ: farZ, rasterizationRateMap: rasterizationRateMap, queuedFrame: queuedFrame, framePose: framePose, simdDeviceAnchor: simdDeviceAnchor, drawable: drawable)
-            }
-            else
-            {
-                reprojectedFramesInARow = 0;
-
-                let noFramePose = simdDeviceAnchor
-                // TODO: draw a cool loading logo
-                renderNothing(0, commandBuffer: commandBuffer, renderTargetColor: drawable.colorTextures[0], renderTargetDepth: drawable.depthTextures[0], viewports: viewports, viewTransforms: viewTransforms, sentViewTangents: sentViewTangents, realViewTangents: realViewTangents, nearZ: nearZ, farZ: farZ, rasterizationRateMap: rasterizationRateMap, queuedFrame: queuedFrame, framePose: noFramePose, simdDeviceAnchor: simdDeviceAnchor, drawable: drawable)
-                
-                renderOverlay(commandBuffer: commandBuffer, renderTargetColor: drawable.colorTextures[0], renderTargetDepth: drawable.depthTextures[0], viewports: viewports, viewTransforms: viewTransforms, sentViewTangents: sentViewTangents, realViewTangents: realViewTangents, nearZ: nearZ, farZ: farZ, rasterizationRateMap: rasterizationRateMap, queuedFrame: queuedFrame, framePose: noFramePose, simdDeviceAnchor: simdDeviceAnchor)
-                renderStreamingFrameDepth(commandBuffer: commandBuffer, renderTargetColor: drawable.colorTextures[0], renderTargetDepth: drawable.depthTextures[0], viewports: viewports, viewTransforms: viewTransforms, sentViewTangents: sentViewTangents, realViewTangents: realViewTangents, nearZ: nearZ, farZ: farZ, rasterizationRateMap: rasterizationRateMap, queuedFrame: queuedFrame)
-            }
-            
+            let uniforms = makeViewUniforms(drawable: drawable, viewTransforms: viewTransforms,
+                                            sentViewTangents: sentViewTangents, realViewTangents: realViewTangents,
+                                            nearZ: nearZ, farZ: farZ, framePose: framePose, simdDeviceAnchor: simdDeviceAnchor)
+            renderDrawable(drawable, commandBuffer: commandBuffer, uniforms: uniforms, video: videoFrame, chaperone: chaperone)
             drawable.encodePresent(commandBuffer: commandBuffer)
         }
         
@@ -1106,7 +874,7 @@ class Renderer {
         commandBuffer.commit()
         frame.endSubmission()
         
-        EventHandler.shared.publishShownFrame(queuedFrame)
+        EventHandler.shared.publishShownFrame(queuedFrame, stream: stream)
         EventHandler.shared.lastQueuedFramePose = framePreviouslyPredictedPose
     }
     
@@ -1196,340 +964,281 @@ class Renderer {
         }
     }
     
-    // Only renders the frame depth, used to correct depth after the overlay is rendered
-    // because Apple's Metal renderer is kinda weird about it.
-    func renderStreamingFrameDepth(commandBuffer: MTLCommandBuffer, renderTargetColor: MTLTexture, renderTargetDepth: MTLTexture, viewports: [MTLViewport], viewTransforms: [simd_float4x4], sentViewTangents: [simd_float4], realViewTangents: [simd_float4], nearZ: Double, farZ: Double, rasterizationRateMap: MTLRasterizationRateMap?, queuedFrame: QueuedFrame?) {
-        // Depth only (2.1.1). It attached the presented picture with load + dontCare: a full read of the colour every frame for nothing, and
-        // contents Metal leaves undefined after the pass. Klepton and OpenVRLink write this depth in their single colour pass; here the
-        // overlays come in between, so the pass stays, without the colour.
-        let renderPassDescriptor = MTLRenderPassDescriptor()
-        renderPassDescriptor.depthAttachment.texture = renderTargetDepth
-        renderPassDescriptor.depthAttachment.loadAction = .clear
-        renderPassDescriptor.depthAttachment.storeAction = .store
-        renderPassDescriptor.depthAttachment.clearDepth = 0.000000001
-        renderPassDescriptor.rasterizationRateMap = rasterizationRateMap
-        
-        renderPassDescriptor.renderTargetArrayLength = viewports.count
-        
-        /// Final pass rendering code here
-        guard let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
-            fatalError("Failed to create render encoder")
-        }
-        
-        renderEncoder.label = "Rerender depth"
-        
-        renderEncoder.pushDebugGroup("Draw ALVR Frame Depth")
-        renderEncoder.setCullMode(.back)
-        renderEncoder.setFrontFacing(.counterClockwise)
-        renderEncoder.setRenderPipelineState(videoFrameDepthOnlyPipelineState)
-        renderEncoder.setDepthStencilState(depthStateAlways)
-#if !targetEnvironment(simulator)
-        renderEncoder.setDepthClipMode(.clamp)
-#endif
-        
-        renderEncoder.setVertexBuffer(dynamicUniformBuffer, offset:uniformBufferOffset, index: BufferIndex.uniforms.rawValue)
-        
-        renderEncoder.setViewports(viewports)
-        
-        if viewports.count > 1 {
-            var viewMappings = (0..<viewports.count).map {
-                MTLVertexAmplificationViewMapping(viewportArrayIndexOffset: UInt32($0),
-                                                  renderTargetArrayIndexOffset: UInt32($0))
+
+    /// One pass for a layered drawable, or one pass per physical texture for dedicated views.
+    private func renderDrawable(_ drawable: LayerRenderer.Drawable, commandBuffer: MTLCommandBuffer,
+                                uniforms: UniformsArray, video: VideoDraw?, chaperone: [(PlaneAnchor, simd_float4)]) {
+        let overlay = snapshotOverlay()
+        if dedicatedViews {
+            for eye in drawable.views.indices {
+                renderTarget(drawable, views: eye..<(eye + 1), commandBuffer: commandBuffer, uniforms: uniforms,
+                             video: video, overlay: overlay, chaperone: chaperone)
             }
-            renderEncoder.setVertexAmplificationCount(viewports.count, viewMappings: &viewMappings)
+        } else {
+            renderTarget(drawable, views: drawable.views.indices, commandBuffer: commandBuffer, uniforms: uniforms,
+                         video: video, overlay: overlay, chaperone: chaperone)
         }
-        
+    }
+
+    private func renderTarget(_ drawable: LayerRenderer.Drawable, views: Range<Int>, commandBuffer: MTLCommandBuffer,
+                              uniforms: UniformsArray, video: VideoDraw?, overlay: Overlay,
+                              chaperone: [(PlaneAnchor, simd_float4)]) {
+        guard let first = views.first else { return }
+        let maps = views.map { drawable.views[$0].textureMap }
+        let texture = dedicatedViews ? maps[0].textureIndex : 0
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = drawable.colorTextures[texture]
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        let opaque = video != nil && video?.border == nil
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: opaque ? 1 : 0)
+        pass.depthAttachment.texture = drawable.depthTextures[texture]
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .store
+        pass.depthAttachment.clearDepth = Double(backgroundDepth)
+        let rateMaps = drawable.rasterizationRateMaps
+        if rateMaps.indices.contains(texture) {
+            pass.rasterizationRateMap = rateMaps[texture]
+        }
+        if views.count > 1 {
+            pass.renderTargetArrayLength = drawable.colorTextures[texture].arrayLength
+        } else if !dedicatedViews {
+            pass.colorAttachments[0].slice = maps[0].sliceIndex
+            pass.depthAttachment.slice = maps[0].sliceIndex
+        }
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
+            fatalError("Failed to create drawable render encoder")
+        }
+        encoder.label = dedicatedViews ? "AirFrameXR eye \(first)" : "AirFrameXR drawable"
+        encoder.setFrontFacing(.counterClockwise)
+#if !targetEnvironment(simulator)
+        encoder.setDepthClipMode(.clamp)
+#endif
+        // Metal copies the small uniform block for each pass. The right eye cannot overwrite
+        // the left eye's view selection while its commands are still in flight.
+        var passUniforms = uniforms
+        passUniforms.firstView = Int32(first)
+        encoder.setVertexBytes(&passUniforms, length: MemoryLayout<UniformsArray>.stride, index: BufferIndex.uniforms.rawValue)
+        encoder.setViewports(maps.map { $0.viewport })
+        if views.count > 1 {
+            var mappings = maps.enumerated().map { index, map in
+                MTLVertexAmplificationViewMapping(viewportArrayIndexOffset: UInt32(index),
+                                                  renderTargetArrayIndexOffset: UInt32(map.sliceIndex))
+            }
+            encoder.setVertexAmplificationCount(views.count, viewMappings: &mappings)
+        }
+
+        if let video {
+            drawVideo(video, on: encoder)
+        }
+        let drewOverlay = drawOverlay(overlay, on: encoder)
+        let drewChaperone = drawChaperone(chaperone, on: encoder)
+        if drewOverlay || drewChaperone {
+            // Overlay depth may extend beyond the picture. Reset the entire view before restoring the quad.
+            clearDepth(backgroundDepth, on: encoder)
+        }
+        if video == nil || drewOverlay || drewChaperone {
+            encoder.setTriangleFillMode(.fill)
+            encoder.setCullMode(.back)
+            encoder.setDepthStencilState(depthStateAlways)
+            encoder.setRenderPipelineState(frameDepthPipeline)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+        encoder.endEncoding()
+    }
+
+    // A fullscreen triangle resets depth within each amplified viewport without ending the pass.
+    private func clearDepth(_ value: Float, on encoder: MTLRenderCommandEncoder) {
+        var depth = value
+        encoder.setTriangleFillMode(.fill)
+        encoder.setCullMode(.none)
+        encoder.setDepthStencilState(depthStateAlways)
+        encoder.setRenderPipelineState(clearDepthPipeline)
+        encoder.setVertexBytes(&depth, length: MemoryLayout<Float>.size, index: BufferIndex.depthClear.rawValue)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    }
+
+    private func beginOverlay(on encoder: MTLRenderCommandEncoder) {
+        // Each group used to start with its own clear. A wall must remain visible over the wireframe.
+        clearDepth(0, on: encoder)
+        encoder.setCullMode(.back)
+        encoder.setRenderPipelineState(pipelineState)
+        encoder.setDepthStencilState(depthStateGreater)
+    }
+
+    // Build the texture views and sample the live sharpening flag once for all drawables and both eyes.
+    private func prepareVideo(_ queuedFrame: QueuedFrame, pipelines: VideoPipelines) -> VideoDraw {
+        let pixelBuffer = queuedFrame.imageBuffer
+        let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let packed = VideoHandler.isFormatSecret(format)
+        if lastVideoFormat != format {
+            lastVideoFormat = format
+            let path = packed ? "packed, bilinear" : "bi-planar, adaptive with optional CAS"
+            EventHandler.shared.streamLog("Video format \(format) (\(path))")
+        }
+        let textureTypes = VideoHandler.getTextureTypesForFormat(format)
+        var planes: [(CVMetalTexture, MTLTexture)] = []
+        planes.reserveCapacity(textureTypes.count)
+        for (i, textureType) in textureTypes.enumerated() {
+            guard textureType != .invalid else { break }
+            var textureOut: CVMetalTexture?
+            let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, i)
+            let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, i)
+            let err = CVMetalTextureCacheCreateTextureFromImage(nil, metalTextureCache, pixelBuffer, nil,
+                                                                textureType, width, height, i, &textureOut)
+            guard err == 0, let textureOut, let metalTexture = CVMetalTextureGetTexture(textureOut) else {
+                fatalError("Cannot bind video plane \(i), CVReturn \(err)")
+            }
+            planes.append((textureOut, metalTexture))
+        }
+        let border = packed ? pipelines.packedBorder : pipelines.biPlanarBorder
+        return VideoDraw(frame: packed ? pipelines.packed : pipelines.biPlanar,
+                         border: pipelines.inputs.key.enabled ? border : nil,
+                         sharpen: packed ? nil : (alvr_airframexr_sharpen_enabled() ? 1 : 0),
+                         planes: planes)
+    }
+
+    private func drawVideo(_ video: VideoDraw, on renderEncoder: MTLRenderCommandEncoder) {
+        renderEncoder.pushDebugGroup("Video")
+        renderEncoder.setRenderPipelineState(video.frame)
+        if var sharpen = video.sharpen {
+            renderEncoder.setFragmentBytes(&sharpen, length: MemoryLayout<UInt32>.size,
+                                           index: BufferIndex.videoOptions.rawValue)
+        }
+        for (i, plane) in video.planes.enumerated() {
+            renderEncoder.setFragmentTexture(plane.1, index: i)
+        }
+
+        // The frame shader emits premultiplied zero for keyed pixels, so it still writes the quad's depth.
+        renderEncoder.setCullMode(.back)
+        renderEncoder.setDepthStencilState(depthStateAlways)
         renderEncoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        if let borderPipeline = video.border {
+            renderEncoder.setCullMode(.none)
+            renderEncoder.setDepthStencilState(depthStateAlwaysNoWrite)
+            renderEncoder.setRenderPipelineState(borderPipeline)
+            renderEncoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 10)
+        }
         renderEncoder.popDebugGroup()
-        renderEncoder.endEncoding()
     }
-    
-    // Clears the render target, nothing more nothing less.
-    func renderNothing(_ whichIdx: Int, commandBuffer: MTLCommandBuffer, renderTargetColor: MTLTexture, renderTargetDepth: MTLTexture, viewports: [MTLViewport], viewTransforms: [simd_float4x4], sentViewTangents: [simd_float4], realViewTangents: [simd_float4], nearZ: Double, farZ: Double, rasterizationRateMap: MTLRasterizationRateMap?, queuedFrame: QueuedFrame?, framePose: simd_float4x4, simdDeviceAnchor: simd_float4x4, drawable: LayerRenderer.Drawable?) {
-        self.updateDynamicBufferState()
-        
-        self.updateGameStateForVideoFrame(whichIdx, drawable: drawable, viewTransforms: viewTransforms, sentViewTangents: sentViewTangents, realViewTangents: realViewTangents, nearZ: nearZ, farZ: farZ, framePose: framePose, simdDeviceAnchor: simdDeviceAnchor)
-        
-        let renderPassDescriptor = MTLRenderPassDescriptor()
-        renderPassDescriptor.colorAttachments[0].texture = renderTargetColor
-        renderPassDescriptor.colorAttachments[0].loadAction = .clear
-        renderPassDescriptor.colorAttachments[0].storeAction = .store
-        renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0)
-        renderPassDescriptor.depthAttachment.texture = renderTargetDepth
-        renderPassDescriptor.depthAttachment.loadAction = .clear
-        renderPassDescriptor.depthAttachment.storeAction = .store
-        renderPassDescriptor.depthAttachment.clearDepth = 0.0
-        renderPassDescriptor.rasterizationRateMap = rasterizationRateMap
-        
-        renderPassDescriptor.renderTargetArrayLength = viewports.count
 
-        
-        /// Final pass rendering code here
-        guard let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
-            fatalError("Failed to create render encoder")
+    // Start each overlay group's depth work lazily, only on its first actual draw.
+    private func bindPlane(_ transform: simd_float4x4, color: simd_float4, proximity: Bool,
+                           on encoder: MTLRenderCommandEncoder, firstBind: inout Bool) {
+        if firstBind {
+            beginOverlay(on: encoder)
+            firstBind = false
         }
-        
-        renderEncoder.label = "Rendering Nothing"
-        
-        renderEncoder.pushDebugGroup("Draw Nothing")
-        renderEncoder.setCullMode(.back)
-        renderEncoder.setFrontFacing(.counterClockwise)
-        renderEncoder.setRenderPipelineState(videoFrameDepthPipelineState)
-        renderEncoder.setDepthStencilState(depthStateAlways)
-#if !targetEnvironment(simulator)
-        renderEncoder.setDepthClipMode(.clamp)
-#endif
-        
-        renderEncoder.setVertexBuffer(dynamicUniformBuffer, offset:uniformBufferOffset, index: BufferIndex.uniforms.rawValue)
-        renderEncoder.setVertexBuffer(dynamicPlaneUniformBuffer, offset:planeUniformBufferOffset, index: BufferIndex.planeUniforms.rawValue) // unused
-        
-        renderEncoder.setViewports(viewports)
-        
-        if viewports.count > 1 {
-            var viewMappings = (0..<viewports.count).map {
-                MTLVertexAmplificationViewMapping(viewportArrayIndexOffset: UInt32($0),
-                                                  renderTargetArrayIndexOffset: UInt32($0))
-            }
-            renderEncoder.setVertexAmplificationCount(viewports.count, viewMappings: &viewMappings)
-        }
-        
-        renderEncoder.setVertexBuffer(fullscreenQuadBuffer, offset: 0, index: VertexAttribute.position.rawValue)
-        renderEncoder.setVertexBuffer(fullscreenQuadBuffer, offset: (3*4)*4, index: VertexAttribute.texcoord.rawValue)
-        renderEncoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-        
-        renderEncoder.endEncoding()
+        var plane = PlaneUniform(planeTransform: transform, planeColor: color, planeDoProximity: proximity ? 1 : 0)
+        encoder.setVertexBytes(&plane, length: MemoryLayout<PlaneUniform>.stride, index: BufferIndex.planeUniforms.rawValue)
     }
-    
-    // Renders a wireframe overlay on top of the existing video frame (or nothing)
-    func renderOverlay(commandBuffer: MTLCommandBuffer, renderTargetColor: MTLTexture, renderTargetDepth: MTLTexture, viewports: [MTLViewport], viewTransforms: [simd_float4x4], sentViewTangents: [simd_float4], realViewTangents: [simd_float4],  nearZ: Double, farZ: Double, rasterizationRateMap: MTLRasterizationRateMap?, queuedFrame: QueuedFrame?, framePose: simd_float4x4, simdDeviceAnchor: simd_float4x4)
-    {
-        // Toss out the depth buffer, keep colors
-        let renderPassDescriptor = MTLRenderPassDescriptor()
-        renderPassDescriptor.colorAttachments[0].texture = renderTargetColor
-        renderPassDescriptor.colorAttachments[0].loadAction = .load
-        renderPassDescriptor.colorAttachments[0].storeAction = .store
-        renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0)
-        renderPassDescriptor.depthAttachment.texture = renderTargetDepth
-        renderPassDescriptor.depthAttachment.loadAction = .clear
-        renderPassDescriptor.depthAttachment.storeAction = .dontCare
-        renderPassDescriptor.depthAttachment.clearDepth = 0.0
-        renderPassDescriptor.rasterizationRateMap = rasterizationRateMap
-        
-        renderPassDescriptor.renderTargetArrayLength = viewports.count
-        
-        guard let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
-            fatalError("Failed to create render encoder")
-        }
-        renderEncoder.label = "Plane Render Encoder"
-        renderEncoder.pushDebugGroup("Draw planes")
-        renderEncoder.setCullMode(.back)
-        renderEncoder.setFrontFacing(.counterClockwise)
-        renderEncoder.setViewports(viewports)
-        renderEncoder.setVertexBuffer(dynamicUniformBuffer, offset:uniformBufferOffset, index: BufferIndex.uniforms.rawValue)
-        renderEncoder.setVertexBuffer(dynamicPlaneUniformBuffer, offset:planeUniformBufferOffset, index: BufferIndex.planeUniforms.rawValue) // unused
-        
-        if viewports.count > 1 {
-            var viewMappings = (0..<viewports.count).map {
-                MTLVertexAmplificationViewMapping(viewportArrayIndexOffset: UInt32($0),
-                                                  renderTargetArrayIndexOffset: UInt32($0))
-            }
-            renderEncoder.setVertexAmplificationCount(viewports.count, viewMappings: &viewMappings)
-        }
-        
-        renderEncoder.setRenderPipelineState(pipelineState)
-        renderEncoder.setDepthStencilState(depthStateGreater)
-#if !targetEnvironment(simulator)
-        renderEncoder.setDepthClipMode(.clamp)
-#endif
 
-        WorldTracker.shared.lockPlaneAnchors()
-        
+    private func drawPlane(_ plane: PlaneAnchor, color: simd_float4, fill: MTLTriangleFillMode,
+                           on encoder: MTLRenderCommandEncoder, firstBind: inout Bool) {
+        let faces = plane.geometry.meshFaces
+        guard faces.primitive == .triangle, faces.count > 0 else { return }
+        let vertices = plane.geometry.meshVertices.buffer
+        encoder.setVertexBuffer(vertices, offset: 0, index: VertexAttribute.position.rawValue)
+        encoder.setVertexBuffer(vertices, offset: 0, index: VertexAttribute.texcoord.rawValue)
+        bindPlane(plane.originFromAnchorTransform, color: color, proximity: fill == .fill, on: encoder, firstBind: &firstBind)
+        encoder.setTriangleFillMode(fill)
+        encoder.drawIndexedPrimitives(type: .triangle, indexCount: faces.count * 3,
+                                      indexType: faces.bytesPerIndex == 2 ? .uint16 : .uint32,
+                                      indexBuffer: faces.buffer, indexBufferOffset: 0)
+    }
+
+    private struct Overlay {
+        var planes: [PlaneAnchor] = []
+        var transforms: [simd_float4x4] = []
+        var scales: [Float] = []
+        var meshes: [(simd_float4x4, simd_float4)] = []
+    }
+
+    // Consume debug geometry once and keep the same plane set for both eyes.
+    private func snapshotOverlay() -> Overlay {
+        let tracker = WorldTracker.shared
+        var overlay = Overlay()
+        if fadeInOverlayAlpha > 0 {
+            tracker.lockPlaneAnchors()
+            overlay.planes = Array(tracker.planeAnchors.values)
+            tracker.unlockPlaneAnchors()
+        }
+        tracker.lockDebuggables()
+        swap(&overlay.transforms, &tracker.debuggableMats)
+        swap(&overlay.scales, &tracker.debuggableScales)
+        swap(&overlay.meshes, &tracker.debuggableMeshes)
+        tracker.unlockDebuggables()
+        return overlay
+    }
+
+    private func drawOverlay(_ overlay: Overlay, on renderEncoder: MTLRenderCommandEncoder) -> Bool {
         var firstBind = true
-        if fadeInOverlayAlpha > 0.0 {
-            // Render planes
-            for planeEntry in WorldTracker.shared.planeAnchors {
-                let plane = planeEntry.value
-                let faces = plane.geometry.meshFaces
-                
-                // VRR can't do lines
-                if faces.primitive != GeometryElement.Primitive.triangle {
-                    continue
-                }
-                
-                renderEncoder.setVertexBuffer(plane.geometry.meshVertices.buffer, offset: 0, index: VertexAttribute.position.rawValue)
-                renderEncoder.setVertexBuffer(plane.geometry.meshVertices.buffer, offset: 0, index: VertexAttribute.texcoord.rawValue)
-                
-                //self.updateGameStateForVideoFrame(drawable: drawable, framePose: framePose, planeTransform: plane.originFromAnchorTransform)
-                selectNextPlaneUniformBuffer()
-                self.planeUniforms[0].planeTransform = plane.originFromAnchorTransform
-                self.planeUniforms[0].planeColor = planeToColor(plane: plane)
-                self.planeUniforms[0].planeDoProximity = 1.0
-                if firstBind {
-                    renderEncoder.setVertexBuffer(dynamicPlaneUniformBuffer, offset:planeUniformBufferOffset, index: BufferIndex.planeUniforms.rawValue)
-                    firstBind = false
-                } else {
-                    renderEncoder.setVertexBufferOffset(planeUniformBufferOffset, index: BufferIndex.planeUniforms.rawValue)
-                }
-                
-                renderEncoder.setTriangleFillMode(.fill)
-                renderEncoder.drawIndexedPrimitives(type: faces.primitive == .triangle ? MTLPrimitiveType.triangle : MTLPrimitiveType.line,
-                                                    indexCount: faces.count*3,
-                                                    indexType: faces.bytesPerIndex == 2 ? MTLIndexType.uint16 : MTLIndexType.uint32,
-                                                    indexBuffer: faces.buffer,
-                                                    indexBufferOffset: 0)
-            }
-            
-            // Render lines
-            for planeEntry in WorldTracker.shared.planeAnchors {
-                let plane = planeEntry.value
-                let faces = plane.geometry.meshFaces
-                
-                // VRR can't do lines
-                if faces.primitive != GeometryElement.Primitive.triangle {
-                    continue
-                }
-                
-                renderEncoder.setVertexBuffer(plane.geometry.meshVertices.buffer, offset: 0, index: VertexAttribute.position.rawValue)
-                renderEncoder.setVertexBuffer(plane.geometry.meshVertices.buffer, offset: 0, index: VertexAttribute.texcoord.rawValue)
-                
-                //self.updateGameStateForVideoFrame(drawable: drawable, framePose: framePose, planeTransform: plane.originFromAnchorTransform)
-                selectNextPlaneUniformBuffer()
-                self.planeUniforms[0].planeTransform = plane.originFromAnchorTransform
-                self.planeUniforms[0].planeColor = planeToLineColor(plane: plane)
-                self.planeUniforms[0].planeDoProximity = 0.0
-                if firstBind {
-                    renderEncoder.setVertexBuffer(dynamicPlaneUniformBuffer, offset:planeUniformBufferOffset, index: BufferIndex.planeUniforms.rawValue)
-                    firstBind = false
-                } else {
-                    renderEncoder.setVertexBufferOffset(planeUniformBufferOffset, index: BufferIndex.planeUniforms.rawValue)
-                }
-                
-                renderEncoder.setTriangleFillMode(.lines)
-                renderEncoder.drawIndexedPrimitives(type: faces.primitive == .triangle ? MTLPrimitiveType.triangle : MTLPrimitiveType.line,
-                                                    indexCount: faces.count*3,
-                                                    indexType: faces.bytesPerIndex == 2 ? MTLIndexType.uint16 : MTLIndexType.uint32,
-                                                    indexBuffer: faces.buffer,
-                                                    indexBufferOffset: 0)
-            }
+        // Draw all fills before the wireframe, using the same depth test for both.
+        for plane in overlay.planes {
+            drawPlane(plane, color: planeToColor(plane: plane), fill: .fill, on: renderEncoder, firstBind: &firstBind)
         }
-        
-        WorldTracker.shared.unlockPlaneAnchors()
-        
-        WorldTracker.shared.lockDebuggables()
-        
-        // Render lines
-        for i in 0..<WorldTracker.shared.debuggableMats.count {
-            let matTransform = WorldTracker.shared.debuggableMats[i]
+        for plane in overlay.planes {
+            drawPlane(plane, color: planeToLineColor(plane: plane), fill: .lines, on: renderEncoder, firstBind: &firstBind)
+        }
+
+        for (matTransform, basisScaleFactor) in zip(overlay.transforms, overlay.scales) {
             let basisColors = [simd_float4(1.0, 0.0, 0.0, 1.0), simd_float4(0.0, 1.0, 0.0, 1.0), simd_float4(0.0, 0.0, 1.0, 1.0)]
-            let basisScaleFactor: Float = WorldTracker.shared.debuggableScales[i]
             let basisScale = simd_float3x3(basisScaleFactor).asFloat4x4()
-            
+            let transform = matTransform.columns.3.asFloat3().asFloat4x4() * (basisScale * matTransform.orientationOnly().asFloat4x4())
+
             for i in 0..<3 {
                 renderEncoder.setVertexBuffer(unitVectorXYZBuffer, offset: 0, index: VertexAttribute.position.rawValue)
                 renderEncoder.setVertexBuffer(unitVectorXYZBuffer, offset: (3*4)*4, index: VertexAttribute.texcoord.rawValue)
-                
-                selectNextPlaneUniformBuffer()
-                self.planeUniforms[0].planeTransform = (matTransform.columns.3.asFloat3()).asFloat4x4() * (basisScale * matTransform.orientationOnly().asFloat4x4())
-                self.planeUniforms[0].planeColor = basisColors[i]
-                self.planeUniforms[0].planeDoProximity = 0.0
-                if firstBind {
-                    renderEncoder.setVertexBuffer(dynamicPlaneUniformBuffer, offset:planeUniformBufferOffset, index: BufferIndex.planeUniforms.rawValue)
-                    firstBind = false
-                } else {
-                    renderEncoder.setVertexBufferOffset(planeUniformBufferOffset, index: BufferIndex.planeUniforms.rawValue)
-                }
-                
+
+                bindPlane(transform, color: basisColors[i], proximity: false, on: renderEncoder, firstBind: &firstBind)
                 renderEncoder.setTriangleFillMode(.lines)
                 renderEncoder.drawPrimitives(type: .triangle, vertexStart: 3*i, vertexCount: 3)
             }
         }
 
         // Render solid bodies (currently only the Steam Controller shell).
-        if !WorldTracker.shared.debuggableMeshes.isEmpty, let meshBuffer = ibexMeshBuffer(), ibexMeshVertexCount > 0 {
-            for (matTransform, color) in WorldTracker.shared.debuggableMeshes {
+        if !overlay.meshes.isEmpty, let meshBuffer = ibexMeshBuffer(), ibexMeshVertexCount > 0 {
+            for (matTransform, color) in overlay.meshes {
                 renderEncoder.setVertexBuffer(meshBuffer, offset: 0, index: VertexAttribute.position.rawValue)
                 // Texcoords are unused by the plane fragment shader, which is
                 // flat-coloured — bind the position buffer again rather than
                 // carrying a second one purely to satisfy the descriptor.
                 renderEncoder.setVertexBuffer(meshBuffer, offset: 0, index: VertexAttribute.texcoord.rawValue)
 
-                selectNextPlaneUniformBuffer()
-                self.planeUniforms[0].planeTransform = matTransform
-                self.planeUniforms[0].planeColor = color
-                self.planeUniforms[0].planeDoProximity = 0.0
-                if firstBind {
-                    renderEncoder.setVertexBuffer(dynamicPlaneUniformBuffer, offset:planeUniformBufferOffset, index: BufferIndex.planeUniforms.rawValue)
-                    firstBind = false
-                } else {
-                    renderEncoder.setVertexBufferOffset(planeUniformBufferOffset, index: BufferIndex.planeUniforms.rawValue)
-                }
-
+                bindPlane(matTransform, color: color, proximity: false, on: renderEncoder, firstBind: &firstBind)
                 renderEncoder.setTriangleFillMode(.lines)
                 renderEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: ibexMeshVertexCount)
             }
         }
 
-        WorldTracker.shared.debuggableMats = []
-        WorldTracker.shared.debuggableScales = []
-        WorldTracker.shared.debuggableMeshes = []
-        WorldTracker.shared.unlockDebuggables()
-        
-        renderEncoder.popDebugGroup()
-        renderEncoder.endEncoding()
+        return !firstBind
     }
 
-    // Renders the chaperone proximity overlay on top of the existing video frame.
-    func renderChaperone(commandBuffer: MTLCommandBuffer, renderTargetColor: MTLTexture, renderTargetDepth: MTLTexture, viewports: [MTLViewport], rasterizationRateMap: MTLRasterizationRateMap?, simdDeviceAnchor: simd_float4x4) {
-        let renderPassDescriptor = MTLRenderPassDescriptor()
-        renderPassDescriptor.colorAttachments[0].texture = renderTargetColor
-        renderPassDescriptor.colorAttachments[0].loadAction = .load
-        renderPassDescriptor.colorAttachments[0].storeAction = .store
-        renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0)
-        renderPassDescriptor.depthAttachment.texture = renderTargetDepth
-        renderPassDescriptor.depthAttachment.loadAction = .clear
-        renderPassDescriptor.depthAttachment.storeAction = .dontCare
-        renderPassDescriptor.depthAttachment.clearDepth = 0.0
-        renderPassDescriptor.rasterizationRateMap = rasterizationRateMap
-        renderPassDescriptor.renderTargetArrayLength = viewports.count
-
-        guard let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
-            fatalError("Failed to create render encoder")
+    private func drawChaperone(_ renderables: [(PlaneAnchor, simd_float4)], on renderEncoder: MTLRenderCommandEncoder) -> Bool {
+        var firstBind = true
+        for (plane, color) in renderables {
+            drawPlane(plane, color: color, fill: .fill, on: renderEncoder, firstBind: &firstBind)
         }
-        renderEncoder.label = "Chaperone Render Encoder"
-        renderEncoder.pushDebugGroup("Draw chaperone")
-        renderEncoder.setCullMode(.back)
-        renderEncoder.setFrontFacing(.counterClockwise)
-        renderEncoder.setViewports(viewports)
-        renderEncoder.setVertexBuffer(dynamicUniformBuffer, offset:uniformBufferOffset, index: BufferIndex.uniforms.rawValue)
-        renderEncoder.setVertexBuffer(dynamicPlaneUniformBuffer, offset:planeUniformBufferOffset, index: BufferIndex.planeUniforms.rawValue) // unused
+        return !firstBind
+    }
 
-        if viewports.count > 1 {
-            var viewMappings = (0..<viewports.count).map {
-                MTLVertexAmplificationViewMapping(viewportArrayIndexOffset: UInt32($0),
-                                                  renderTargetArrayIndexOffset: UInt32($0))
-            }
-            renderEncoder.setVertexAmplificationCount(viewports.count, viewMappings: &viewMappings)
+    private func updateChaperone(headPosition: SIMD3<Float>?, distance: Int) -> [(PlaneAnchor, simd_float4)] {
+        guard distance > 0, let headPosition else {
+            if chaperoneSystem.isEnabled { chaperoneSystem.reset() }
+            return []
         }
-
-        renderEncoder.setRenderPipelineState(pipelineState)
-        renderEncoder.setDepthStencilState(depthStateGreater)
-#if !targetEnvironment(simulator)
-        renderEncoder.setDepthClipMode(.clamp)
-#endif
-
         let planesSnapshot = WorldTracker.shared.snapshotPlaneData()
 #if CHAPERONE_PROFILE
         let profileStart = CACurrentMediaTime()
 #endif
+        let controllers = WorldTracker.shared.chaperoneControllers()
         let output = chaperoneSystem.update(planes: planesSnapshot,
-                                            headPose: simdDeviceAnchor,
-                                            leftHandPose: WorldTracker.shared.lastLeftHandPose,
-                                            rightHandPose: WorldTracker.shared.lastRightHandPose,
-                                            worldFromSteamVR: WorldTracker.shared.worldTrackingSteamVRTransform,
-                                            chaperoneDistanceCm: ALVRClientApp.gStore.settings.chaperoneDistanceCm,
-                                            now: CACurrentMediaTime(),
-                                            leftControllerPresent: WorldTracker.shared.leftControllerPose != nil,
-                                            rightControllerPresent: WorldTracker.shared.rightControllerPose != nil) { isLeft, amplitude, duration in
+                                            headPosition: headPosition,
+                                            leftController: controllers.left,
+                                            rightController: controllers.right,
+                                            chaperoneDistanceCm: distance,
+                                            now: CACurrentMediaTime()) { isLeft, amplitude, duration in
             WorldTracker.shared.enqueueHapticsPulse(isLeft: isLeft, amplitude: amplitude, duration: duration)
         }
 
@@ -1559,194 +1268,6 @@ class Renderer {
             chaperoneProfileSamples = 0
         }
 #endif
-
-        var firstBind = true
-        for (plane, planeColor) in output.renderables {
-            let faces = plane.geometry.meshFaces
-
-            // VRR can't do lines
-            if faces.primitive != GeometryElement.Primitive.triangle {
-                continue
-            }
-
-            renderEncoder.setVertexBuffer(plane.geometry.meshVertices.buffer, offset: 0, index: VertexAttribute.position.rawValue)
-            renderEncoder.setVertexBuffer(plane.geometry.meshVertices.buffer, offset: 0, index: VertexAttribute.texcoord.rawValue)
-
-            selectNextPlaneUniformBuffer()
-            self.planeUniforms[0].planeTransform = plane.originFromAnchorTransform
-            self.planeUniforms[0].planeColor = planeColor
-            self.planeUniforms[0].planeDoProximity = 1.0
-            if firstBind {
-                renderEncoder.setVertexBuffer(dynamicPlaneUniformBuffer, offset:planeUniformBufferOffset, index: BufferIndex.planeUniforms.rawValue)
-                firstBind = false
-            } else {
-                renderEncoder.setVertexBufferOffset(planeUniformBufferOffset, index: BufferIndex.planeUniforms.rawValue)
-            }
-            
-            renderEncoder.setTriangleFillMode(.fill)
-            renderEncoder.drawIndexedPrimitives(type: faces.primitive == .triangle ? MTLPrimitiveType.triangle : MTLPrimitiveType.line,
-                                                indexCount: faces.count*3,
-                                                indexType: faces.bytesPerIndex == 2 ? MTLIndexType.uint16 : MTLIndexType.uint32,
-                                                indexBuffer: faces.buffer,
-                                                indexBufferOffset: 0)
-        }
-
-        renderEncoder.popDebugGroup()
-        renderEncoder.endEncoding()
-    }
-
-    
-    // Sets up rendering a video frame, including uniforms
-    func beginRenderStreamingFrame(_ whichIdx: Int, commandBuffer: MTLCommandBuffer, renderTargetColor: MTLTexture, renderTargetDepth: MTLTexture, viewports: [MTLViewport], viewTransforms: [simd_float4x4], sentViewTangents: [simd_float4], realViewTangents: [simd_float4], nearZ: Double, farZ: Double, rasterizationRateMap: MTLRasterizationRateMap?, queuedFrame: QueuedFrame?, framePose: simd_float4x4, simdDeviceAnchor: simd_float4x4, drawable: LayerRenderer.Drawable?) -> (any MTLRenderCommandEncoder)? {
-        self.updateDynamicBufferState()
-        
-        self.updateGameStateForVideoFrame(whichIdx, drawable: drawable, viewTransforms: viewTransforms, sentViewTangents: sentViewTangents, realViewTangents: realViewTangents, nearZ: nearZ, farZ: farZ, framePose: framePose, simdDeviceAnchor: simdDeviceAnchor)
-        
-        let renderPassDescriptor = MTLRenderPassDescriptor()
-        renderPassDescriptor.colorAttachments[0].texture = renderTargetColor
-        renderPassDescriptor.colorAttachments[0].loadAction = whichIdx == 0 ? .clear : .load
-        renderPassDescriptor.colorAttachments[0].storeAction = .store
-        // With a chroma key the clear is transparent and the ring outside the declared frame is drawn by renderStreamingFrame (black where the
-        // frame's edge is picture, transparent where it is the key colour); without one the clear is the opaque black.
-        renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: chromaKeyEnabled ? 0.0 : 1.0)
-        renderPassDescriptor.rasterizationRateMap = rasterizationRateMap
-        
-        renderPassDescriptor.renderTargetArrayLength = viewports.count
-        
-        /// Final pass rendering code here
-        guard let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
-            fatalError("Failed to create render encoder")
-        }
-        
-        renderEncoder.label = "Primary Render Encoder"
-        renderEncoder.pushDebugGroup("Draw ALVR Frames")
-        
-        guard let queuedFrame = queuedFrame else {
-            renderEncoder.endEncoding()
-            return nil
-        }
-        
-        // https://cs.android.com/android/platform/superproject/main/+/main:external/webrtc/sdk/objc/components/renderer/metal/RTCMTLNV12Renderer.mm;l=108;drc=a81e9c82fc3fbc984f0f110407d1e44c9c01958a
-        let pixelBuffer = queuedFrame.imageBuffer
-        let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        let formatStr = VideoHandler.coreVideoPixelFormatToStr[format, default: "unknown"]
-        
-        if VideoHandler.isFormatSecret(format) {
-            renderEncoder.setRenderPipelineState(videoFramePipelineState_SecretYpCbCrFormats)
-            videoBorderPipelineState = videoBorderPipelineState_SecretYpCbCrFormats
-        }
-        else {
-            renderEncoder.setRenderPipelineState(videoFramePipelineState_YpCbCrBiPlanar)
-            videoBorderPipelineState = videoBorderPipelineState_YpCbCrBiPlanar
-            // A single snapshot for both eyes. The PC's headset checkbox can change mid-stream.
-            var sharpen: UInt32 = alvr_airframexr_sharpen_enabled() ? 1 : 0
-            renderEncoder.setFragmentBytes(&sharpen, length: MemoryLayout<UInt32>.size,
-                                           index: BufferIndex.videoOptions.rawValue)
-        }
-        
-        //print("Pixel format \(formatStr) (\(format))")
-        let textureTypes = VideoHandler.getTextureTypesForFormat(CVPixelBufferGetPixelFormatType(pixelBuffer))
-        
-        for i in 0...1 {
-            var textureOut:CVMetalTexture! = nil
-            var err:OSStatus = 0
-            let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, i)
-            let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, i)
-            
-            if textureTypes[i] == MTLPixelFormat.invalid {
-                break
-            }
-            
-            err = CVMetalTextureCacheCreateTextureFromImage(
-                    nil, metalTextureCache, pixelBuffer, nil, textureTypes[i],
-                    width, height, i, &textureOut);
-            
-            if err != 0 {
-                fatalError("CVMetalTextureCacheCreateTextureFromImage \(err)")
-            }
-            guard let metalTexture = CVMetalTextureGetTexture(textureOut) else {
-                fatalError("CVMetalTextureGetTexture")
-            }
-            if !((metalTexture.debugDescription?.contains("decompressedPixelFormat") ?? true) || (metalTexture.debugDescription?.contains("isCompressed = 1") ?? true)) && EventHandler.shared.totalFramesRendered % 90*5 == 0 {
-                print("NO COMPRESSION ON VT FRAME!!!! AAAAAAAAA go file feedback again :(")
-            }
-            renderEncoder.setFragmentTexture(metalTexture, index: i)
-        }
-        
-        // Snoop for pixel formats
-        /*for idx in 620..<0xFFFF {
-            guard let format = MTLPixelFormat.init(rawValue: UInt(idx)) else {
-                continue
-            }
-            do {
-                var desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: MTLPixelFormat.invalid, width: 1, height:1, mipmapped: false)
-                desc.pixelFormat = format
-                for line in desc.debugDescription.split(separator: "\n") {
-                    if line.contains("pixelFormat") {
-                        print(idx, line)
-                        break
-                    }
-                }
-            }
-            catch {
-                continue
-            }
-        }*/
-        
-        renderEncoder.setCullMode(.none)
-        renderEncoder.setFrontFacing(.counterClockwise)
-#if !targetEnvironment(simulator)
-        renderEncoder.setDepthClipMode(.clamp)
-#endif
-        
-        renderEncoder.setVertexBuffer(dynamicUniformBuffer, offset:uniformBufferOffset, index: BufferIndex.uniforms.rawValue)
-
-        return renderEncoder
-    }
-    
-    // Actually do the video frame render.
-    func renderStreamingFrame(_ whichIdx: Int, commandBuffer: MTLCommandBuffer, renderEncoder: any MTLRenderCommandEncoder, renderTargetColor: MTLTexture, renderTargetDepth: MTLTexture, viewports: [MTLViewport], viewTransforms: [simd_float4x4], sentViewTangents: [simd_float4], realViewTangents: [simd_float4], nearZ: Double, farZ: Double, rasterizationRateMap: MTLRasterizationRateMap?, framePose: simd_float4x4, simdDeviceAnchor: simd_float4x4) {
-        renderEncoder.setViewports(viewports)
-        
-        if viewports.count > 1 {
-            var viewMappings = (0..<viewports.count).map {
-                MTLVertexAmplificationViewMapping(viewportArrayIndexOffset: UInt32($0),
-                                                  renderTargetArrayIndexOffset: UInt32($0))
-            }
-            renderEncoder.setVertexAmplificationCount(viewports.count, viewMappings: &viewMappings)
-        }
-        
-        renderEncoder.drawPrimitives(type: .triangleStrip, vertexStart: whichIdx*4, vertexCount: 4)
-        
-        // The ring outside the declared frame, only when the chroma key is on (otherwise the clear is already opaque black). The frame's textures and
-        // uniforms are bound; the ring and the frame do not overlap.
-        if chromaKeyEnabled, let borderPipeline = videoBorderPipelineState {
-            renderEncoder.setRenderPipelineState(borderPipeline)
-            renderEncoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 10)
-        }
-    }
-    
-    // Finish video frame encoding.
-    func endRenderStreamingFrame(renderEncoder: any MTLRenderCommandEncoder) {
-        renderEncoder.popDebugGroup()
-        renderEncoder.endEncoding()
-    }
-    
-    // Render an overlay on top of the video frame.
-    func renderStreamingFrameOverlays(_ whichIdx: Int, commandBuffer: MTLCommandBuffer, renderTargetColor: MTLTexture, renderTargetDepth: MTLTexture, viewports: [MTLViewport], viewTransforms: [simd_float4x4], sentViewTangents: [simd_float4], realViewTangents: [simd_float4], nearZ: Double, farZ: Double, rasterizationRateMap: MTLRasterizationRateMap?, queuedFrame: QueuedFrame?, framePose: simd_float4x4, simdDeviceAnchor: simd_float4x4, drawable: LayerRenderer.Drawable?) {
-        self.updateDynamicBufferState()
-        
-        self.updateGameStateForVideoFrame(whichIdx, drawable: drawable, viewTransforms: viewTransforms, sentViewTangents: sentViewTangents, realViewTangents: realViewTangents, nearZ: nearZ, farZ: farZ, framePose: framePose, simdDeviceAnchor: simdDeviceAnchor)
-        
-        if fadeInOverlayAlpha > 0.0 || WorldTracker.shared.debuggableMats.count > 0 || WorldTracker.shared.debuggableMeshes.count > 0 {
-            // Not super kosher--we need the depth to be correct for the video frame box, but we can't have the view
-            // outside of the video frame box be 0.0 depth or it won't get rastered by the compositor at all.
-            // So we re-render the frame depth.
-            renderOverlay(commandBuffer: commandBuffer, renderTargetColor: renderTargetColor, renderTargetDepth: renderTargetDepth, viewports: viewports, viewTransforms: viewTransforms, sentViewTangents: sentViewTangents, realViewTangents: realViewTangents, nearZ: nearZ, farZ: farZ, rasterizationRateMap: rasterizationRateMap, queuedFrame: queuedFrame, framePose: framePose, simdDeviceAnchor: simdDeviceAnchor)
-        }
-        if ALVRClientApp.gStore.settings.chaperoneDistanceCm > 0 || chaperoneSystem.hasActiveState {
-            renderChaperone(commandBuffer: commandBuffer, renderTargetColor: renderTargetColor, renderTargetDepth: renderTargetDepth, viewports: viewports, rasterizationRateMap: rasterizationRateMap, simdDeviceAnchor: simdDeviceAnchor)
-        }
-        renderStreamingFrameDepth(commandBuffer: commandBuffer, renderTargetColor: renderTargetColor, renderTargetDepth: renderTargetDepth, viewports: viewports, viewTransforms: viewTransforms, sentViewTangents: sentViewTangents, realViewTangents: realViewTangents, nearZ: nearZ, farZ: farZ, rasterizationRateMap: rasterizationRateMap, queuedFrame: queuedFrame)
+        return output.renderables
     }
 }

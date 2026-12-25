@@ -8,8 +8,10 @@ app being backgrounded. It needs no Mac, no Xcode and no headset.
 ```
 tools/protocol-harness/build.sh [--tsan]          # build/protocol_harness[_tsan]
 tools/protocol-harness/run.sh [--tsan] [name...]  # every scenario by default; one line per scenario, exit = number failed
-build/protocol_harness list
-build/protocol_harness run <name> --out DIR [--echo]
+tools/protocol-harness/chaperone_check.sh        # independent synthetic room and controller checks
+tools/protocol-harness/build/protocol_harness settings  # 100 restarts, concurrent readers and stale completions
+tools/protocol-harness/build/protocol_harness list
+tools/protocol-harness/build/protocol_harness run <name> --out DIR [--echo]
 ```
 
 `HARNESS_CORE_STOCK=1` models stock client_core, which sends the statistics packet while it holds its statistics mutex
@@ -30,7 +32,16 @@ Toolchain: Swift 6.x for Linux from swift.org. The Ubuntu 24.04 tarball works on
 | client_core C API | `Harness/FakeCore.swift`, exported under the real names from `CAlvr/alvr_client_core.h` (cbindgen output, same command as `build_and_repack.sh:29`). The video receive thread follows `client_core/src/connection.rs:317-367`: IDR, loss and decoder-saturation handling, and the 10-packet unread cap. `report_fatal_decoder_error` leads to a reconnect. |
 | Streamer | A script in `Harness/main.swift`. Idle frames run at 30 fps. Game cadence, pose age and jitter are set per scenario. A stall sends nothing. The next frame after an IDR request is an IDR, and DecoderConfig is re-sent with every IDR. Encoder rebuild and stream restart are also modelled. |
 | Decoder | `VideoHandler` stand-in in `Harness/AppStubs.swift`. Decoding is synchronous on the core's thread, like VideoToolbox with flags 0. A P frame fails when its reference was not decoded, when its config differs from the session's, or when the session is invalidated. |
-| Render thread | `Harness/DisplaySim.swift`. It ticks at 90 Hz and calls the client's `pollFrameForDisplay`, `publishShownFrame` and `markSubmitted`. The rest mirrors `Renderer.renderFrame`'s protocol calls line by line, without Metal. |
+| Render thread | `Harness/DisplaySim.swift`. It ticks at 90 Hz and calls the client's `pollFrameForDisplay`, `publishShownFrame` and `markSubmitted`. It uses simulated GPU timestamps and a single time for the rendering deadline and presentation. It cannot measure Metal performance. |
+
+The settings check runs the production event loop and JSON decoder. The fake core tags each settings document
+with the negotiated width. Concurrent readers check the paired values across 100 restarts, including repeated
+negotiations. Replaying a previous connection's frame or submission timestamp must leave the new one alone.
+For Thread Sanitizer, build with `--tsan` and run `tools/protocol-harness/build/protocol_harness_tsan settings`.
+
+The separate `chaperone_check.sh` compiles the production `ChaperoneSystem.swift` with small Swift stand-ins for ARKit
+planes and the cached room geometry. It checks body and grip distances, disappearing controllers, pulse timing,
+the toggle and seated mode. Run it again with `-D CHAPERONE_PROFILE` to cover the profiling build.
 
 Each verdict comes from what the wearer would have seen at each display tick: a new frame, a repeated frame, or nothing.
 The verdict fails if fewer than 80 % of ticks show a new frame from one second after the last transition, if the client

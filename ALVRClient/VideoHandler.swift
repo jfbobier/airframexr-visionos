@@ -14,7 +14,6 @@ let forceFastSecretTextureFormats = false
 
 
 let defaultRefreshRate = Float(VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) ? 120.0 : 90.0)
-var refreshRate = defaultRefreshRate
 //
 // Non-conclusive list of interesting private Metal pixel formats
 //
@@ -122,6 +121,7 @@ let kCVPixelFormatType_Lossless_420YpCbCr10PackedBiPlanarFullRange_compat = 0x26
 
 struct VideoHandler {
     static func createVideoDecoder(initialNals: UnsafeMutableBufferPointer<UInt8>, codec: Int) -> (VTDecompressionSession?, CMFormatDescription?) {
+        let stream = EventHandler.shared.currentStream
         var videoFormat:CMFormatDescription? = nil
         var err:OSStatus = 0
         
@@ -181,8 +181,9 @@ struct VideoHandler {
         }
         
 
-        // Optimize display for 24P film viewing if selected
-        VideoHandler.applyRefreshRate(videoFormat: videoFormat)
+        if let stream {
+            applyRefreshRate(videoFormat: videoFormat, stream: stream)
+        }
         
         if decompressionSession == nil {
             print("no session??")
@@ -985,10 +986,10 @@ struct VideoHandler {
     }
     
 
-    static func applyRefreshRate(videoFormat: CMFormatDescription?) {
-        let streamFPS = ALVRClientApp.gStore.settings.streamFPS
+    static var streamFPS: String { GlobalSettingsStore.shared.snapshot().streamFPS }
 
-        refreshRate = EventHandler.effectiveRefreshRate(setting: streamFPS, negotiated: EventHandler.shared.negotiatedRefreshRate, deviceDefault: defaultRefreshRate)
+    static func applyRefreshRate(videoFormat: CMFormatDescription?, stream: StreamSettings) {
+        let refreshRate = stream.refreshRate
 
         // HACK, on purpose: when the streamer asks for 90 Hz the display is asked for 100 Hz (every Vision Pro, M5 included, so there is one
         // rule to maintain). On the M2 headset the 100 Hz mode performed better than 90 Hz in the field (about 3 deadline misses per 1000
@@ -999,14 +1000,12 @@ struct VideoHandler {
         print("Setting refresh rate preference to:", displayRequest, "(stream", refreshRate, ")")
 
         DispatchQueue.main.async {
+            guard EventHandler.shared.currentStream === stream else { return }
             RefreshRateDisplayLink.shared.apply(refreshRate: displayRequest)
             // Signal to the display hardware to match our content's refresh rate
-            if videoFormat == nil {
-               return
-            }
-            if let window = currentKeyWindow() {
+            if let videoFormat, let window = currentKeyWindow() {
                 let avDisplayManager = window.avDisplayManager
-                avDisplayManager.preferredDisplayCriteria = AVDisplayCriteria(refreshRate: displayRequest, formatDescription: videoFormat!)
+                avDisplayManager.preferredDisplayCriteria = AVDisplayCriteria(refreshRate: displayRequest, formatDescription: videoFormat)
             }
         }
     }

@@ -1097,7 +1097,7 @@ final class CameraModel: NSObject, ObservableObject {
                     self.currentCroppedPixelbuffer = cropped
                     self.currentCroppedExtent = ciImage.extent
                     
-                    if ALVRClientApp.gStore.settings.showFaceTrackingDebug {
+                    if GlobalSettingsStore.shared.snapshot().showFaceTrackingDebug {
                         if let cgImage = self.ciContext.createCGImage(ciImage, from: ciImage.extent) {
                             Task { @MainActor in
                                 self.currentCroppedImage = cgImage
@@ -1139,7 +1139,7 @@ nonisolated extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate 
                 self.currentCroppedPixelbuffer = pixelBuffer
                 self.currentCroppedExtent = ciImage.extent
                 Task { @MainActor in
-                    if ALVRClientApp.gStore.settings.showFaceTrackingDebug {
+                    if GlobalSettingsStore.shared.snapshot().showFaceTrackingDebug {
                         if let cgImage = self.ciContext.createCGImage(ciImage, from: ciImage.extent) {
                             self.currentCroppedImage = cgImage
                         }

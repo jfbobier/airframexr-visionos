@@ -49,7 +49,7 @@ vertex ColorInOutPlane vertexShader(Vertex in [[stage_in]],
 {
     ColorInOutPlane out;
 
-    Uniforms uniforms = uniformsArray.uniforms[amp_id];
+    Uniforms uniforms = uniformsArray.uniforms[uniformsArray.firstView + amp_id];
     
     float4 position = float4(in.position, 1.0);
     out.position = uniforms.projectionMatrix * uniforms.modelViewMatrix * planeUniform.planeTransform * position;
@@ -88,7 +88,7 @@ vertex ColorInOut hudVertexShader(Vertex in [[stage_in]],
                                   constant PlaneUniform & planeUniform [[ buffer(BufferIndexPlaneUniforms) ]])
 {
     ColorInOut out;
-    Uniforms uniforms = uniformsArray.uniforms[amp_id];
+    Uniforms uniforms = uniformsArray.uniforms[uniformsArray.firstView + amp_id];
     float4 position = float4(in.position, 1.0);
     out.position = uniforms.projectionMatrix * uniforms.modelViewMatrix * planeUniform.planeTransform * position;
     out.texCoord = in.texCoord;
@@ -188,7 +188,7 @@ vertex ColorInOut videoFrameVertexShader(ushort vertexID [[vertex_id]],
                                ushort amp_id [[amplification_id]],
                                constant UniformsArray & uniformsArray [[ buffer(BufferIndexUniforms) ]])
 {
-    int which = (vertexID >= 4 ? 1 : 0) + amp_id;
+    int which = uniformsArray.firstView + amp_id;
     Uniforms uniforms = uniformsArray.uniforms[which];
     
     return videoFrameVertexShaderCommon(vertexID, which, uniforms.projectionMatrix, uniforms.modelViewMatrixFrame, uniforms.tangents);
@@ -196,12 +196,13 @@ vertex ColorInOut videoFrameVertexShader(ushort vertexID [[vertex_id]],
 
 // The ring between the declared frame and the edge of the view: 10 vertices, a triangle strip of 4 quads around the frame quad. Inner vertices sit on the
 // frame quad's corners, outer ones far outside the view. Both carry the corner's texCoord and eye to extend the edge without overdrawing the frame.
-// Draws amp_id's eye only (the frame quad's vertexStart is 0 for both eyes).
+// A dedicated eye uses a single invocation, so amplification_id alone cannot select its half.
 vertex ColorInOut videoFrameBorderVertexShader(ushort vertexID [[vertex_id]],
                                ushort amp_id [[amplification_id]],
                                constant UniformsArray & uniformsArray [[ buffer(BufferIndexUniforms) ]])
 {
-    Uniforms uniforms = uniformsArray.uniforms[amp_id];
+    int which = uniformsArray.firstView + amp_id;
+    Uniforms uniforms = uniformsArray.uniforms[which];
     // corners in strip order: top-left, top-right, bottom-right, bottom-left, top-left (same uv as the frame quad's vertices 0..3)
     const float2 cornerUV[5] = { float2(0.0, 1.0), float2(1.0, 1.0), float2(1.0, 0.0), float2(0.0, 0.0), float2(0.0, 1.0) };
     float2 uv = cornerUV[vertexID >> ushort(1)];
@@ -214,7 +215,7 @@ vertex ColorInOut videoFrameBorderVertexShader(ushort vertexID [[vertex_id]],
 
     ColorInOut out;
     out.position = uniforms.projectionMatrix * uniforms.modelViewMatrixFrame * float4(x, y, -500.0, 1.0);
-    out.eyeStart = amp_id == 0 ? 0.0f : 0.5f;
+    out.eyeStart = which == 0 ? 0.0f : 0.5f;
     out.texCoord = float2(uv.x * 0.5 + out.eyeStart, uv.y);
     return out;
 }
@@ -508,8 +509,12 @@ fragment half4 videoFrameBorderFragmentShader_SecretYpCbCrFormats(ColorInOut in 
     return half4(0.0h, 0.0h, 0.0h, videoFrameFragmentShader_common(videoFrameSampleSecretYpCbCrFormats(in.texCoord, in.eyeStart, in_tex_y)).a);
 }
 
-fragment float4 videoFrameDepthFragmentShader(ColorInOut in [[stage_in]], texture2d<float> in_tex_y, texture2d<float> in_tex_uv) {
-    return float4(0.0, 0.0, 0.0, 0.0);
+// In-pass depth reset for the wireframe and proximity overlays. Amplification routes the
+// same clip-space triangle to each eye. The pipeline has no fragment function.
+vertex float4 clearDepthVertexShader(uint vertexID [[vertex_id]],
+                                     constant float &depth [[buffer(BufferIndexDepthClear)]]) {
+    const float2 corners[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+    return float4(corners[vertexID], depth, 1.0f);
 }
 
 struct CopyVertexOut {

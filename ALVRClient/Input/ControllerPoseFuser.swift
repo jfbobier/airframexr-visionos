@@ -63,6 +63,8 @@ struct FusedControllerPose {
     /// How much of the pose is actually observed rather than dead-reckoned.
     /// 1.0 = both hands on the device, 0.0 = nothing has been seen for a while.
     var confidence: Float
+    /// A physical warning needs a fresh position even while the game pose coasts through a tracking gap.
+    var positionObserved: Bool
     /// Which grips capsense reports as held, for the debug overlay.
     var heldLeft: Bool
     var heldRight: Bool
@@ -614,6 +616,7 @@ final class ControllerPoseFuser {
                                    linearVelocity: linearVelocity,
                                    angularVelocity: angularVelocity,
                                    confidence: confidence,
+                                   positionObserved: observed != nil,
                                    heldLeft: heldLeft,
                                    heldRight: heldRight)
     }
