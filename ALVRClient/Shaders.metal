@@ -12,12 +12,6 @@
 
 using namespace metal;
 
-// QP-map and plain full-frame streams share the unwarped layout.
-// Set false for the 2.1.0 filter. FFR always uses the original filter.
-constant bool ADAPTIVE_FULL_FRAME = true;
-constant float CAS_SHARPNESS = 0.5f;
-constant float CAS_BLEND = 0.25f;
-
 typedef struct
 {
     float3 position [[attribute(VertexAttributePosition)]];
@@ -42,7 +36,6 @@ typedef struct
 {
     float4 position [[position]];
     float2 texCoord;
-    float eyeStart [[flat]]; // Left or right half of the side-by-side video, even at u == 0.5.
 } ColorInOut;
 
 vertex ColorInOutPlane vertexShader(Vertex in [[stage_in]],
@@ -95,7 +88,6 @@ vertex ColorInOut hudVertexShader(Vertex in [[stage_in]],
     float4 position = float4(in.position, 1.0);
     out.position = uniforms.projectionMatrix * uniforms.modelViewMatrix * planeUniform.planeTransform * position;
     out.texCoord = in.texCoord;
-    out.eyeStart = 0.0f;
     return out;
 }
 
@@ -214,8 +206,11 @@ ColorInOut videoFrameVertexShaderCommon(ushort vertexID [[vertex_id]],
         position.y *= tangents[2] * 500.0;
     }
     out.position = projectionMatrix * modelViewMatrixFrame * position;
-    out.eyeStart = which == 0 ? 0.0f : 0.5f;
-    out.texCoord = float2(uv.x * 0.5 + out.eyeStart, uv.y);
+    if (which == 0) {
+        out.texCoord = float2((uv.x * 0.5), uv.y);
+    } else {
+        out.texCoord = float2((uv.x * 0.5) + 0.5,  uv.y);
+    }
 
     return out;
 }
@@ -231,8 +226,8 @@ vertex ColorInOut videoFrameVertexShader(ushort vertexID [[vertex_id]],
 }
 
 // The ring between the declared frame and the edge of the view: 10 vertices, a triangle strip of 4 quads around the frame quad. Inner vertices sit on the
-// frame quad's corners, outer ones far outside the view. Both carry the corner's texCoord and eye to extend the edge without overdrawing the frame.
-// Draws amp_id's eye only (the frame quad's vertexStart is 0 for both eyes).
+// frame quad's corners, outer ones far outside the view; both carry the corner's texCoord, so the picture's edge texel is extended outward (clamp to
+// edge) with no per-pixel clamp and no overdraw of the frame itself. Draws amp_id's eye only (the frame quad's vertexStart is 0 for both eyes).
 vertex ColorInOut videoFrameBorderVertexShader(ushort vertexID [[vertex_id]],
                                ushort amp_id [[amplification_id]],
                                constant UniformsArray & uniformsArray [[ buffer(BufferIndexUniforms) ]])
@@ -250,8 +245,7 @@ vertex ColorInOut videoFrameBorderVertexShader(ushort vertexID [[vertex_id]],
 
     ColorInOut out;
     out.position = uniforms.projectionMatrix * uniforms.modelViewMatrixFrame * float4(x, y, -500.0, 1.0);
-    out.eyeStart = amp_id == 0 ? 0.0f : 0.5f;
-    out.texCoord = float2(uv.x * 0.5 + out.eyeStart, uv.y);
+    out.texCoord = float2(uv.x * 0.5 + (amp_id == 0 ? 0.0 : 0.5), uv.y);
     return out;
 }
 
@@ -357,23 +351,21 @@ half chromaKeyMaskFromStreamer(half3 rgb) {
     return half(max(max(startMask.x, max(startMask.y, startMask.z)), max(endMask.x, max(endMask.y, endMask.z))));
 }
 
-half4 videoFrameFragmentShader_common(half3 color_in, half3 key_in) {
+half4 videoFrameFragmentShader_common(half3 color_in) {
     half3 color = EncodingNonlinearToLinearRGB_half(color_in, ENCODING_GAMMA);
-    // The unsharpened picture always drives opacity, including the border ring.
-    const half3 keyColor = CHROMAKEY_ENABLED ? EncodingNonlinearToLinearRGB_half(key_in, ENCODING_GAMMA) : color;
     
     half4 colorOut = half4(color.rgb, 1.0);
     // Keyed pixels are WRITTEN transparent (premultiplied zero), not discarded: a discarded fragment would leave whatever the render pass cleared
     // to in place. This pipeline does not blend, so the zero replaces the pixel and the compositor shows the room there: between games (the idle
     // colour), around the desktop mirror (its background is the idle colour), never in a game, which paints its own picture.
     if (CHROMAKEY_ENABLED && CHROMAKEY_MODE != 0) {
-        half mask = chromaKeyMaskFromStreamer(keyColor);
+        half mask = chromaKeyMaskFromStreamer(color.rgb);
         // Premultiplied alpha, as the compositor expects
         return half4(colorOut.rgb * mask, colorOut.a * mask);
     }
     else if (CHROMAKEY_ENABLED) {
         half4 chromaKeyHSV = half4(rgb2hsv(half3(CHROMAKEY_COLOR)), 1.0);
-        half4 newHSV = half4(rgb2hsv(keyColor), 1.0);
+        half4 newHSV = half4(rgb2hsv(color.rgb), 1.0);
         half mask = colorclose_hsv(newHSV.rgb, chromaKeyHSV.rgb, half2(CHROMAKEY_LERP_DIST_RANGE));
         if (mask <= 0.0) {
             return half4(0.0h);
@@ -398,10 +390,6 @@ half4 videoFrameFragmentShader_common(half3 color_in, half3 key_in) {
     
     //technically not accurate, since sRGB is below 1.0, but it makes colors pop a bit
     //color = linearToDisplayP3 * color;
-}
-
-half4 videoFrameFragmentShader_common(half3 color) {
-    return videoFrameFragmentShader_common(color, color);
 }
 
 // Catmull-Rom (bicubic) sample with five bilinear fetches (the nine-tap form of M. Pettineo, "Filtering Textures" / the Jimenez
@@ -432,111 +420,27 @@ half4 sampleCatmullRom5(texture2d<half> tex, float2 uv) {
     return result / half(weightSum);
 }
 
-// The correction on a flat side of a step would draw a halo. Bound it by
-// half the smaller contrast to the two outer taps, reusing the same reads.
-static half2 limitedCorrection(half2 center, half2 lo, half2 hi, half phase, half gain, half amount) {
-    const half2 delta = gain * (center - mix(lo, hi, half2(phase)));
-    if (amount == 0.0h) return delta;
-    const half2 limit = 0.5h * min(abs(center - lo), abs(center - hi));
-    return mix(delta, clamp(delta, -limit, limit), half2(amount));
-}
-
-static half2 sampleFullFramePlane(texture2d<half> tex, float2 uv, float eyeStart, float2 uvFootprint2) {
-    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear, mip_filter::none);
-    const float2 size = float2(tex.get_width(), tex.get_height());
-    const float2 footprint2 = uvFootprint2 * size * size;
-    // Fade the cubic lobes independently around the old 0.9 threshold. When
-    // either axis is undersampled, taper the whole kernel back to bilinear.
-    const float largest = max(footprint2.x, footprint2.y);
-    const float fade = 1.0f - smoothstep(1.0f, 1.125f * 1.125f, largest);
-    const float2 strength = fade * (1.0f - smoothstep(float2(0.85f * 0.85f), float2(0.95f * 0.95f), footprint2));
-
-    // Texture clamp alone allows taps to cross the internal eye boundary.
-    const float first = eyeStart * size.x + 0.5f;
-    const float last = (eyeStart + 0.5f) * size.x - 0.5f;
-    float2 pos = uv * size;
-    pos.x = clamp(pos.x, first, last);
-    if (all(strength == 0.0f)) return tex.sample(s, pos).rg;
-
-    // Preserve full cubic in both axes. Limit new lobes as we approach
-    // the old switch to bilinear, where a halo would be a regression.
-    const half amount = half(smoothstep(0.85f * 0.85f, 0.90f * 0.90f, largest));
-    const float2 base = floor(pos - 0.5f) + 0.5f;
-    const float2 f = pos - base;
-    // Blend the 1D Catmull-Rom weights with linear weights before combining
-    // the two inner taps. The outer weights sum to -a on each axis.
-    const float2 a = 0.5f * strength * f * (1.0f - f);
-    const float2 middle = 1.0f + a;
-    float2 center = base + (f + a * (3.0f * f - 1.0f)) / middle;
-    center.x = clamp(center.x, first, last);
-    const half2 value = tex.sample(s, center).rg;
-    half2 correction = half2(0.0h);
-    if (strength.x > 0.0f) {
-        const float2 lo = float2(max(first, base.x - 1.0f), center.y);
-        const float2 hi = float2(min(last, base.x + 2.0f), center.y);
-        correction += limitedCorrection(value, tex.sample(s, lo).rg, tex.sample(s, hi).rg,
-                                        half(f.x), half(a.x * middle.y), amount);
-    }
-    if (strength.y > 0.0f) {
-        const float2 lo = float2(center.x, base.y - 1.0f);
-        const float2 hi = float2(center.x, base.y + 2.0f);
-        correction += limitedCorrection(value, tex.sample(s, lo).rg, tex.sample(s, hi).rg,
-                                        half(f.y), half(a.y * middle.x), amount);
-    }
-    // Five-tap weight sum after dropping the four corners.
-    return value + correction / half(1.0f - a.x * a.y);
-}
-
-// Luma adaptation of AMD FidelityFX CAS, Copyright (c) 2017-2019 Advanced Micro Devices, Inc.
-// MIT license in LICENSE. Reuse the reconstructed center and approximate linear light with Y' squared.
-static float casLuma(float c, float n, float s, float w, float e) {
-    const float lo = min(c, min(min(n, s), min(w, e)));
-    const float hi = max(c, max(max(n, s), max(w, e)));
-    if (lo <= 0.0f || hi >= 1.0f || hi == lo) return c;
-    const float amplitude = sqrt(min(lo * lo, 1.0f - hi * hi) / max(hi * hi, 1.0e-6f));
-    const float weight = -amplitude / (8.0f - 3.0f * CAS_SHARPNESS);
-    const float linear = (c*c + weight * (n*n + s*s + w*w + e*e)) / (1.0f + 4.0f * weight);
-    return clamp(sqrt(max(0.0f, linear)), lo, hi);
-}
-
-static half sharpenFullFrame(texture2d<half> tex, float2 uv, float eyeStart, float2 uvFootprint2, half luma) {
-    constexpr sampler samp(coord::pixel, address::clamp_to_edge, filter::linear, mip_filter::none);
-    const float2 size = float2(tex.get_width(), tex.get_height());
-    const float2 footprint2 = uvFootprint2 * size * size;
-    // Avoid amplifying aliasing where the compositor keeps fewer samples than the stream supplies.
-    const float fade = 1.0f - smoothstep(1.0f, 1.125f * 1.125f, max(footprint2.x, footprint2.y));
-    if (fade <= 0.0f) return luma;
-    const float first = eyeStart * size.x + 0.5f;
-    const float last = (eyeStart + 0.5f) * size.x - 0.5f;
-    const float2 p = clamp(uv * size, float2(first, 0.5f), float2(last, size.y - 0.5f));
-    const float n = tex.sample(samp, p - float2(0.0f, 1.0f)).r;
-    const float s = tex.sample(samp, p + float2(0.0f, 1.0f)).r;
-    const float w = tex.sample(samp, float2(max(first, p.x - 1.0f), p.y)).r;
-    const float e = tex.sample(samp, float2(min(last, p.x + 1.0f), p.y)).r;
-    return half(mix(float(luma), casLuma(float(luma), n, s, w, e), CAS_BLEND * fade));
-}
-
-half4 videoFrameBiPlanar(float2 texCoord, float eyeStart, texture2d<half> in_tex_y, texture2d<half> in_tex_uv, bool sharpen) {
-    half4 ycbcr;
-    float2 uvFootprint2 = float2(0.0f);
-    if (ADAPTIVE_FULL_FRAME && !FFR_ENABLED) {
-        // Row lengths of the UV Jacobian. Unlike fwidth, these stay constant
-        // under a pure rotation of the output sampling axes.
-        const float2 dx = dfdx(texCoord), dy = dfdy(texCoord);
-        uvFootprint2 = dx * dx + dy * dy;
-        const half y = sampleFullFramePlane(in_tex_y, texCoord, eyeStart, uvFootprint2).r;
-        const half2 cbcr = sampleFullFramePlane(in_tex_uv, texCoord, eyeStart, uvFootprint2);
-        ycbcr = half4(y, cbcr, 1.0h);
+half3 videoFrameSampleYpCbCrBiPlanar(float2 texCoord, texture2d<half> in_tex_y, texture2d<half> in_tex_uv) {
+    
+    float2 sampleCoord;
+    if (FFR_ENABLED) {
+        sampleCoord = decompressAxisAlignedCoord(texCoord);
     } else {
-        const float2 sampleCoord = FFR_ENABLED ? decompressAxisAlignedCoord(texCoord) : texCoord;
-        constexpr sampler colorSampler(mip_filter::none, mag_filter::linear, min_filter::linear);
-        const float2 lumaSize = float2(in_tex_y.get_width(), in_tex_y.get_height());
-        const float2 lumaFootprint = fwidth(sampleCoord) * lumaSize;
-        const bool stretched = max(lumaFootprint.x, lumaFootprint.y) < 0.9;
-        half4 ySample = stretched ? sampleCatmullRom5(in_tex_y, sampleCoord) : in_tex_y.sample(colorSampler, sampleCoord);
-        half4 uvSample = sampleCatmullRom5(in_tex_uv, sampleCoord);
-        ycbcr = half4(ySample.r, uvSample.rg, 1.0f);
+        sampleCoord = texCoord;
     }
+    
+    constexpr sampler colorSampler(mip_filter::none,
+                                   mag_filter::linear,
+                                   min_filter::linear);
+    // How many luma texels one output pixel covers: below 1 the stored picture is stretched (the periphery of foveated encoding,
+    // expanded by decompressAxisAlignedCoord), and only there the luma gets the bicubic filter. Derivatives are taken before any branch.
+    const float2 lumaSize = float2(in_tex_y.get_width(), in_tex_y.get_height());
+    const float2 lumaFootprint = fwidth(sampleCoord) * lumaSize;
+    const bool stretched = max(lumaFootprint.x, lumaFootprint.y) < 0.9;
+    half4 ySample = stretched ? sampleCatmullRom5(in_tex_y, sampleCoord) : in_tex_y.sample(colorSampler, sampleCoord);
+    // The chroma planes are half resolution (4:2:0), so they are always stretched against the luma: bicubic everywhere.
+    half4 uvSample = sampleCatmullRom5(in_tex_uv, sampleCoord);
+    half4 ycbcr = half4(ySample.r, uvSample.rg, 1.0f);
     
     const matrix_half4x4 transform = matrix_half4x4(
         half4(ENCODING_YUV_TRANSFORM_0),
@@ -545,14 +449,8 @@ half4 videoFrameBiPlanar(float2 texCoord, float eyeStart, texture2d<half> in_tex
         half4(ENCODING_YUV_TRANSFORM_3)
     );
     
-    if (ADAPTIVE_FULL_FRAME && !FFR_ENABLED && sharpen) {
-        // Keyed transparency uses the original sample. The extra color
-        // conversion drops out when the pipeline has no key.
-        const half3 keyColor = CHROMAKEY_ENABLED ? NonlinearToLinearRGB_half((transform * ycbcr).rgb) : half3(0.0h);
-        ycbcr.r = sharpenFullFrame(in_tex_y, texCoord, eyeStart, uvFootprint2, ycbcr.r);
-        return videoFrameFragmentShader_common(NonlinearToLinearRGB_half((transform * ycbcr).rgb), keyColor);
-    }
-    return videoFrameFragmentShader_common(NonlinearToLinearRGB_half((transform * ycbcr).rgb));
+    half3 rgb_uncorrect = half3((transform * ycbcr).rgb);
+    return NonlinearToLinearRGB_half(rgb_uncorrect);
 }
 
 half3 videoFrameSampleSecretYpCbCrFormats(float2 texCoord, texture2d<half> in_tex_y) {
@@ -571,9 +469,8 @@ half3 videoFrameSampleSecretYpCbCrFormats(float2 texCoord, texture2d<half> in_te
     return in_tex_y.sample(colorSampler, sampleCoord).rgb;
 }
 
-fragment half4 videoFrameFragmentShader_YpCbCrBiPlanar(ColorInOut in [[stage_in]], texture2d<half> in_tex_y, texture2d<half> in_tex_uv,
-                                                      constant uint &sharpen [[buffer(BufferIndexVideoOptions)]]) {
-    return videoFrameBiPlanar(in.texCoord, in.eyeStart, in_tex_y, in_tex_uv, sharpen != 0u);
+fragment half4 videoFrameFragmentShader_YpCbCrBiPlanar(ColorInOut in [[stage_in]], texture2d<half> in_tex_y, texture2d<half> in_tex_uv) {
+    return videoFrameFragmentShader_common(videoFrameSampleYpCbCrBiPlanar(in.texCoord, in_tex_y, in_tex_uv));
 }
 
 fragment half4 videoFrameFragmentShader_SecretYpCbCrFormats(ColorInOut in [[stage_in]], texture2d<half> in_tex_y) {
@@ -584,7 +481,7 @@ fragment half4 videoFrameFragmentShader_SecretYpCbCrFormats(ColorInOut in [[stag
 // picture (a game), transparent where it is the key colour (the idle frame, the desktop mirror's background): the room shows all the way out.
 // Without a chroma key the common function returns alpha 1, so the ring is opaque black, as the clear colour already is.
 fragment half4 videoFrameBorderFragmentShader_YpCbCrBiPlanar(ColorInOut in [[stage_in]], texture2d<half> in_tex_y, texture2d<half> in_tex_uv) {
-    return half4(0.0h, 0.0h, 0.0h, videoFrameBiPlanar(in.texCoord, in.eyeStart, in_tex_y, in_tex_uv, false).a);
+    return half4(0.0h, 0.0h, 0.0h, videoFrameFragmentShader_common(videoFrameSampleYpCbCrBiPlanar(in.texCoord, in_tex_y, in_tex_uv)).a);
 }
 
 fragment half4 videoFrameBorderFragmentShader_SecretYpCbCrFormats(ColorInOut in [[stage_in]], texture2d<half> in_tex_y) {

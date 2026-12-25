@@ -1605,10 +1605,6 @@ class Renderer {
         else {
             renderEncoder.setRenderPipelineState(videoFramePipelineState_YpCbCrBiPlanar)
             videoBorderPipelineState = videoBorderPipelineState_YpCbCrBiPlanar
-            // A single snapshot for both eyes. The PC's headset checkbox can change mid-stream.
-            var sharpen: UInt32 = alvr_airframexr_sharpen_enabled() ? 1 : 0
-            renderEncoder.setFragmentBytes(&sharpen, length: MemoryLayout<UInt32>.size,
-                                           index: BufferIndex.videoOptions.rawValue)
         }
         
         //print("Pixel format \(formatStr) (\(format))")

@@ -5,7 +5,7 @@ PC runs the game through AirFrameXR's OpenXR runtime (frame generation, foveated
 the ALVR v20 protocol, and this app shows it on the Vision Pro with hand and PlayStation VR2 Sense controller
 tracking.
 
-This experimental branch is based on the 2.1.0 client. The version notes below describe earlier releases.
+Version 1.3.10 (numbered with the AirFrameXR streamer it pairs with). Nearly feature complete; what is left is listed at the end.
 
 ## Credits
 
@@ -16,22 +16,18 @@ ALVR client core integration, the controller and hand input, the chroma key and 
 theirs. The streaming protocol and the client core are [ALVR](https://github.com/alvr-org/ALVR). Both are MIT
 licensed and so is this fork (see `LICENSE`).
 
-The experimental headset sharpening filter adapts AMD's
-[FidelityFX Contrast Adaptive Sharpening (CAS)](https://gpuopen.com/fidelityfx-cas/)
-to Metal luma sampling. Copyright (c) 2017-2019 Advanced Micro Devices, Inc. See the MIT notice in [LICENSE](LICENSE).
-
 ## What this fork adds
 
-The picture section includes the local QP-map experiment.
+Everything below is in the `airframexr-client` branch on top of upstream `main`.
 
 **Picture**
 
 - Metal renderer only. The RealityKit renderer and its options are removed, so there is one code path to tune.
-- On this experimental branch the unwarped bi-planar video path, including QP-map, reconstructs luma and chroma per axis.
-  The Vision Pro **Sharpen in headset** checkbox on the streamer's field-of-view card toggles a light CAS correction
-  during streaming. The PC's sharpening slider is independent. Leave it at zero for a headset comparison.
-  The client starts with CAS off until the first valid message. AirFrameXR sends on by default.
-  Warped and packed video retain their previous filtering. See the [sampling experiment](tools/qp-sampling/README.md).
+- Reconstruction filters, always on (1.3.8): the colour planes (4:2:0, half resolution) are rebuilt with a bicubic
+  (Catmull-Rom) filter instead of the bilinear one the hardware formats use, and the luma gets the same filter where the
+  encoded picture is stretched on screen (the periphery of a foveated stream, a small stream shown large). Where one
+  encoded pixel covers one screen pixel the picture is unchanged. Colour edges are cleaner and the stretched areas sharper;
+  nothing is sharpened or added, so any sharpening stays on the streamer. Details under 1.3.8.
 - Field of view: the app declares the frustum the compositor asks for, as the stock app does at FoV Scale 1, so an
   uncalibrated wearer sees the whole panel. The wearer's own rectangle is set on the PC (the streamer's FOV card or
   the Vision Pro profile, 0.97 / 0.71 / 0.69 / 0.63) and only changes what the game renders. 1.2.0 to 1.3.1 cut the
@@ -132,7 +128,7 @@ Picture quality: two changes in the shader and the texture path, no setting for 
   4.0 ms per frame at 100 Hz (2.2 ms with the hardware formats and no filters, on a different, larger stream, so the two
   numbers are not a clean comparison; the filter's share is at most the difference and is largest on a small stream). In
   196,388 frames, 4 command buffers finished after their presentation time; the GPU is not what misses a frame.
-- The 1.3.8 client left sharpening to the streamer.
+- Not in the client on purpose: sharpening (contrast adaptive or otherwise) alters the image and is done on the streamer.
 
 Not picture: the frame pick shows the newer of two queued frames after a stall (less lag after a refresh-rate switch), the
 client's refresh rate follows the rate the stream negotiates, and the `[tele]` lines in `alvr.log` (display interval, draw
