@@ -9,7 +9,7 @@ on:
     inputs:
       version:
         description: "Marketing version of the TestFlight build to submit (CFBundleShortVersionString)"
-        default: "1.4.1"
+        default: "2.1.1"
       build:
         description: "Build number (empty = the newest valid build of that version)"
         default: ""
@@ -46,7 +46,7 @@ jobs:
       REVIEW_CONTACT_LAST: ${{ secrets.BETA_CONTACT_LAST }}
       REVIEW_CONTACT_PHONE: ${{ secrets.BETA_CONTACT_PHONE }}
       REVIEW_CONTACT_EMAIL: ${{ secrets.BETA_CONTACT_EMAIL }}
-      VERSION: ${{ inputs.version || '1.4.1' }}
+      VERSION: ${{ inputs.version || '2.1.1' }}
       BUILD: ${{ inputs.build }}
       CANCEL_SUBMISSION: ${{ inputs.cancel_submission && '1' || '0' }}
       STATUS_ONLY: ${{ inputs.status_only && '1' || '0' }}

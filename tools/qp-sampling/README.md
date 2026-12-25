@@ -35,9 +35,9 @@ The extra reads are concentrated near the center, which rises from 8 to 12 in Sh
 
 The patch applied cleanly twice with the existing 2.1.0 core patches. The Rust unit test verified valid, repeated, malformed and unrelated messages. Swift loaded the getter through the generated C header and the Linux client library. Five Swift protocol scenarios passed for stream startup, reconfiguration, restarts and link loss. They use a simulated core and do not exercise Metal. A separate half-precision CPU check of the CAS helpers verified 13,000 eye boundaries and read counts and all 1,024 input luma levels.
 
-## Reconstruction with CAS off
+## Full-frame reconstruction with CAS off
 
-The base is client `feb0d95`. The shader switch `ADAPTIVE_FULL_FRAME` in `ALVRClient/Shaders.metal` defaults to true on this experimental branch. Set it to false and rebuild for the 2.1.0 filter.
+Use client `feb0d95` as the 2.1.0 filter baseline. In 2.1.1 both layouts share the adaptive filter on bi-planar streams.
 
 - The PC still assigns QP deltas. There is no UV warp, QP lookup on the headset, extra pass, additional texture or change to the stream. The client samples the existing VideoToolbox planes. Apple's destination rasterization rate map, pose, timing and color conversion stay in place. Physical panel density is unchanged.
 - The test data covers unwarped `YpCbCrBiPlanar` video. The wire layout does not distinguish ordinary full frames from QP-map frames here. The packed format retains bilinear filtering.
