@@ -25,9 +25,9 @@ to Metal luma sampling. Copyright (c) 2017-2019 Advanced Micro Devices, Inc. See
 **Picture**
 
 - Metal renderer only. The RealityKit renderer and its options are removed, so there is one code path to tune.
-- Render quality at its ceiling (2.1.1): the layer was configured for quality 1.0 but drew at the device default, 1888 x 1792
-  physical pixels per eye against 2496 x 2432, so the periphery of the view was softer than it had to be. The app now asks for 1.0
-  once the layer runs and logs the drawable's size; the 10 s `va_ticks` line carries the headset's GPU time per frame and the frames
+- Render quality at its ceiling (2.1.1): the layer was configured for quality 1.0 but never asked to draw at it, so it drew at the
+  device default (1888 x 1792 physical pixels per eye against 2496 x 2432 on a 2025 beta; possibly 1.0 already on current visionOS).
+  The app now asks for 1.0 once the layer runs and logs the quality before and after and the drawable's size; the 10 s `va_ticks` line carries the headset's GPU time per frame and the frames
   that finished after their presentation time (a `headset render` line in the streamer's log once a stream and whenever one is late).
 - Full-frame QP-map and warped bi-planar video share the same adaptive luma and chroma reconstruction.
   The Vision Pro **Sharpen in headset** checkbox on the streamer's field-of-view card toggles a light CAS correction

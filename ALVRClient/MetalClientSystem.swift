@@ -55,9 +55,11 @@ class MetalClientSystem {
         }
     }
     
-    /// The ceiling (ALVRClientApp, maxRenderQuality 1) only sizes the drawable textures; the quality actually rendered starts at the device's
-    /// default: 1888 x 1792 physical per eye against 2496 x 2432 at 1.0 (Renderer.renderFrame), the periphery the softer for it. Asked once the
-    /// layer runs (2.1.1, owner: the headset GPU has room; the 10 s "headset render" line says how much is used).
+    /// The ceiling (ALVRClientApp, maxRenderQuality 1) sizes the drawable textures; the quality actually rendered is a separate request that
+    /// starts at the device's default. Upstream measured 1888 x 1792 physical per eye at the default against 2496 x 2432 at 1.0 on a 2025 beta
+    /// (Renderer.renderFrame); the AirFrameXR profile's logged rate map has the 1.0 screen size (6261 x 5023), so the default may already be 1.0
+    /// on current visionOS: the "render quality" line says which. Asked once the layer runs (2.1.1, owner: the headset GPU has room; Klepton,
+    /// OpenVision and gcn-recomp ask for 1.0 too; the 10 s "headset render" line says how much the GPU spends).
     func applyRenderQuality() {
 #if XCODE_BETA_26
         if #available(visionOS 26.0, *) {
