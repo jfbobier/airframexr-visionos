@@ -336,13 +336,13 @@ class Renderer {
             return
         }
 
-        let foveationVars = FFR.calculateFoveationVars(alvrEvent: streamEvent.STREAMING_STARTED, foveationSettings: settings.video.foveated_encoding)
+        let warp = Warp(streamEvent.STREAMING_STARTED, settings.video.foveated_encoding)
         videoFramePipelineState_YpCbCrBiPlanar = try! buildRenderPipelineForVideoFrameWithDevice(
                             device: device,
                             mtlVertexDescriptor: mtlVertexDescriptor,
                             colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
                             viewCount: layerRenderer?.properties.viewCount ?? renderViewCount,
-                            foveationVars: foveationVars,
+                            warp: warp,
                             variantName: "YpCbCrBiPlanar"
         )
         videoFramePipelineState_SecretYpCbCrFormats = try! buildRenderPipelineForVideoFrameWithDevice(
@@ -350,7 +350,7 @@ class Renderer {
                             mtlVertexDescriptor: mtlVertexDescriptor,
                             colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
                             viewCount: layerRenderer?.properties.viewCount ?? renderViewCount,
-                            foveationVars: foveationVars,
+                            warp: warp,
                             variantName: "SecretYpCbCrFormats"
         )
         videoBorderPipelineState_YpCbCrBiPlanar = try! buildRenderPipelineForVideoFrameWithDevice(
@@ -358,7 +358,7 @@ class Renderer {
                             mtlVertexDescriptor: mtlVertexDescriptor,
                             colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
                             viewCount: layerRenderer?.properties.viewCount ?? renderViewCount,
-                            foveationVars: foveationVars,
+                            warp: warp,
                             variantName: "YpCbCrBiPlanar",
                             vertexName: "videoFrameBorderVertexShader",
                             fragmentPrefix: "videoFrameBorderFragmentShader_"
@@ -368,7 +368,7 @@ class Renderer {
                             mtlVertexDescriptor: mtlVertexDescriptor,
                             colorFormat: layerRenderer?.configuration.colorFormat ?? currentRenderColorFormat,
                             viewCount: layerRenderer?.properties.viewCount ?? renderViewCount,
-                            foveationVars: foveationVars,
+                            warp: warp,
                             variantName: "SecretYpCbCrFormats",
                             vertexName: "videoFrameBorderVertexShader",
                             fragmentPrefix: "videoFrameBorderFragmentShader_"
@@ -548,7 +548,7 @@ class Renderer {
                                                           mtlVertexDescriptor: MTLVertexDescriptor,
                                                           colorFormat: MTLPixelFormat,
                                                           viewCount: Int,
-                                                          foveationVars: FoveationVars,
+                                                          warp: Warp?,
                                                           variantName: String,
                                                           vertexName: String = "videoFrameVertexShader",
                                                           fragmentPrefix: String = "videoFrameFragmentShader_") throws -> MTLRenderPipelineState {
@@ -556,7 +556,8 @@ class Renderer {
 
         let library = device.makeDefaultLibrary()
         let vertexFunction = library?.makeFunction(name: vertexName)
-        let fragmentConstants = FFR.makeFunctionConstants(foveationVars)
+        let fragmentConstants = MTLFunctionConstantValues()
+        fragmentConstants.setWarp(warp)
         
         let settings = ALVRClientApp.gStore.settings
         chromaKeyParams = ChromaKeyParams.current(settings)

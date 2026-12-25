@@ -12,9 +12,6 @@
 
 using namespace metal;
 
-// QP-map and plain full-frame streams share the unwarped layout.
-// Set false for the 2.1.0 filter. FFR always uses the original filter.
-constant bool ADAPTIVE_FULL_FRAME = true;
 constant float CAS_SHARPNESS = 0.5f;
 constant float CAS_BLEND = 0.25f;
 
@@ -111,8 +108,6 @@ fragment half4 hudFragmentShader(ColorInOut in [[stage_in]],
 // FFR_COMMON_SHADER_FORMAT
 
 constant bool FFR_ENABLED [[ function_constant(ALVRFunctionConstantFfrEnabled) ]];
-constant uint2 TARGET_RESOLUTION [[ function_constant(ALVRFunctionConstantFfrCommonShaderTargetResolution) ]];
-constant uint2 OPTIMIZED_RESOLUTION [[ function_constant(ALVRFunctionConstantFfrCommonShaderOptimizedResolution) ]];
 constant float2 EYE_SIZE_RATIO [[ function_constant(ALVRFunctionConstantFfrCommonShaderEyeSizeRatio) ]];
 constant float2 CENTER_SIZE [[ function_constant(ALVRFunctionConstantFfrCommonShaderCenterSize) ]];
 constant float2 CENTER_SHIFT [[ function_constant(ALVRFunctionConstantFfrCommonShaderCenterShift) ]];
@@ -132,61 +127,30 @@ constant float4 ENCODING_YUV_TRANSFORM_1 [[ function_constant(ALVRFunctionConsta
 constant float4 ENCODING_YUV_TRANSFORM_2 [[ function_constant(ALVRFunctionConstantEncodingYUVTransform2) ]];
 constant float4 ENCODING_YUV_TRANSFORM_3 [[ function_constant(ALVRFunctionConstantEncodingYUVTransform3) ]];
 
-float2 TextureToEyeUV(float2 textureUV, bool isRightEye) {
-    // flip distortion horizontally for right eye
-    // left: x * 2; right: (1 - x) * 2
-    return float2((textureUV.x + float(isRightEye) * (1. - 2. * textureUV.x)) * 2., textureUV.y);
+// Inverse of the streamer's axis-aligned quadratic. Measured from the
+// nearest edge of the unit-slope center, d = z + r*(r-1)*z*z/edge.
+// The rationalized root stays finite at the join and for a unit ratio.
+static float2 videoUV(float2 uv, float eyeStart) {
+    if (!FFR_ENABLED) return uv;
+    const bool right = eyeStart > 0.0f;
+    const float2 p = float2(2.0f * (right ? 1.0f - uv.x : uv.x), uv.y);
+    const float2 r = EDGE_RATIO;
+    const float2 lo = 0.5f * (1.0f - CENTER_SIZE) * (1.0f + CENTER_SHIFT);
+    const float2 hi = lo + CENTER_SIZE;
+    const float2 mid = clamp(p, lo, hi);
+    const float2 d = p - mid;
+    const float2 edge = max(select(1.0f - hi, lo, d < 0.0f), float2(1.0e-7f));
+    const float2 z = 2.0f * d / (1.0f + sqrt(1.0f + 4.0f * r * (r - 1.0f) * abs(d) / edge));
+    const float2 q = ((mid - lo + z) * r + lo) * EYE_SIZE_RATIO / (1.0f + (r - 1.0f) * CENTER_SIZE);
+    return float2(right ? 1.0f - q.x * 0.5f : q.x * 0.5f, q.y);
 }
 
-float2 EyeToTextureUV(float2 eyeUV, bool isRightEye) {
-    // left: x / 2; right 1 - (x / 2)
-    return float2(eyeUV.x * 0.5 + float(isRightEye) * (1. - eyeUV.x), eyeUV.y);
+// The last partial texel can include padding. Both eyes pack from the outside in.
+static float2 videoLimit(float2 size) {
+    const float2 eye = float2(size.x * 0.5f, size.y);
+    return FFR_ENABLED ? max(float2(1.0f), floor(eye * EYE_SIZE_RATIO)) : eye;
 }
 
-// DECOMPRESS_AXIS_ALIGNED_FRAGMENT_SHADER
-float2 decompressAxisAlignedCoord(float2 uv) {
-    bool isRightEye = uv.x > 0.5;
-    float2 eyeUV = TextureToEyeUV(uv, isRightEye);
-
-    const float2 c0 = (1. - CENTER_SIZE) * 0.5;
-    const float2 c1 = (EDGE_RATIO - 1.) * c0 * (CENTER_SHIFT + 1.) / EDGE_RATIO;
-    const float2 c2 = (EDGE_RATIO - 1.) * CENTER_SIZE + 1.;
-
-    const float2 loBound = c0 * (CENTER_SHIFT + 1.);
-    const float2 hiBound = c0 * (CENTER_SHIFT - 1.) + 1.;
-    float2 underBound = float2(eyeUV.x < loBound.x, eyeUV.y < loBound.y);
-    float2 inBound = float2(loBound.x < eyeUV.x && eyeUV.x < hiBound.x,
-                        loBound.y < eyeUV.y && eyeUV.y < hiBound.y);
-    float2 overBound = float2(eyeUV.x > hiBound.x, eyeUV.y > hiBound.y);
-
-    float2 center = (eyeUV - c1) * EDGE_RATIO / c2;
-
-    const float2 loBoundC = c0 * (CENTER_SHIFT + 1.) / c2;
-    const float2 hiBoundC = c0 * (CENTER_SHIFT - 1.) / c2 + 1.;
-
-    float2 leftEdge = (-(c1 + c2 * loBoundC) / loBoundC +
-                    sqrt(((c1 + c2 * loBoundC) / loBoundC) * ((c1 + c2 * loBoundC) / loBoundC) +
-                        4. * c2 * (1. - EDGE_RATIO) / (EDGE_RATIO * loBoundC) * eyeUV)) /
-                    (2. * c2 * (1. - EDGE_RATIO)) * (EDGE_RATIO * loBoundC);
-    float2 rightEdge =
-        (-(c2 - EDGE_RATIO * c1 - 2. * EDGE_RATIO * c2 + c2 * EDGE_RATIO * (1. - hiBoundC) +
-        EDGE_RATIO) /
-            (EDGE_RATIO * (1. - hiBoundC)) +
-        sqrt(((c2 - EDGE_RATIO * c1 - 2. * EDGE_RATIO * c2 + c2 * EDGE_RATIO * (1. - hiBoundC) +
-                EDGE_RATIO) /
-            (EDGE_RATIO * (1. - hiBoundC))) *
-                ((c2 - EDGE_RATIO * c1 - 2. * EDGE_RATIO * c2 +
-                    c2 * EDGE_RATIO * (1. - hiBoundC) + EDGE_RATIO) /
-                (EDGE_RATIO * (1. - hiBoundC))) -
-            4. * ((c2 * EDGE_RATIO - c2) * (c1 - hiBoundC + hiBoundC * c2) /
-                        (EDGE_RATIO * (1. - hiBoundC) * (1. - hiBoundC)) -
-                    eyeUV * (c2 * EDGE_RATIO - c2) / (EDGE_RATIO * (1. - hiBoundC))))) /
-        (2. * c2 * (EDGE_RATIO - 1.)) * (EDGE_RATIO * (1. - hiBoundC));
-
-    // todo: idk why these clamps are necessary
-    float2 uncompressedUV = clamp(underBound * leftEdge, float2(0, 0), float2(1, 1)) + clamp(inBound * center, float2(0, 0), float2(1, 1)) + clamp(overBound * rightEdge, float2(0, 0), float2(1, 1));
-    return EyeToTextureUV(uncompressedUV * EYE_SIZE_RATIO, isRightEye);
-}
 
 // VERTEX_SHADER
 
@@ -404,34 +368,6 @@ half4 videoFrameFragmentShader_common(half3 color) {
     return videoFrameFragmentShader_common(color, color);
 }
 
-// Catmull-Rom (bicubic) sample with five bilinear fetches (the nine-tap form of M. Pettineo, "Filtering Textures" / the Jimenez
-// five-tap reduction without the four corner taps, weights renormalised): the sampler's own bilinear does two of the four cubic taps
-// per axis. Interpolates the texel centres exactly, so at 1:1 the picture is unchanged; where a stored texel covers more than one
-// output pixel (the stretched periphery of foveated encoding, the half-resolution chroma planes) it is sharper than bilinear.
-half4 sampleCatmullRom5(texture2d<half> tex, float2 uv) {
-    constexpr sampler s(mip_filter::none, mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    const float2 texSize = float2(tex.get_width(), tex.get_height());
-    const float2 samplePos = uv * texSize;
-    const float2 texPos1 = floor(samplePos - 0.5) + 0.5;
-    const float2 f = samplePos - texPos1;
-    const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    const float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    const float2 w3 = f * f * (-0.5 + 0.5 * f);
-    const float2 w12 = w1 + w2;
-    const float2 offset12 = w2 / w12;
-    const float2 p0 = (texPos1 - 1.0) / texSize;
-    const float2 p3 = (texPos1 + 2.0) / texSize;
-    const float2 p12 = (texPos1 + offset12) / texSize;
-    half4 result = tex.sample(s, float2(p12.x, p0.y)) * half(w12.x * w0.y)
-                 + tex.sample(s, float2(p0.x, p12.y)) * half(w0.x * w12.y)
-                 + tex.sample(s, float2(p12.x, p12.y)) * half(w12.x * w12.y)
-                 + tex.sample(s, float2(p3.x, p12.y)) * half(w3.x * w12.y)
-                 + tex.sample(s, float2(p12.x, p3.y)) * half(w12.x * w3.y);
-    const float weightSum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    return result / half(weightSum);
-}
-
 // The correction on a flat side of a step would draw a halo. Bound it by
 // half the smaller contrast to the two outer taps, reusing the same reads.
 static half2 limitedCorrection(half2 center, half2 lo, half2 hi, half phase, half gain, half amount) {
@@ -441,7 +377,7 @@ static half2 limitedCorrection(half2 center, half2 lo, half2 hi, half phase, hal
     return mix(delta, clamp(delta, -limit, limit), half2(amount));
 }
 
-static half2 sampleFullFramePlane(texture2d<half> tex, float2 uv, float eyeStart, float2 uvFootprint2) {
+static half2 sampleVideoPlane(texture2d<half> tex, float2 uv, float eyeStart, float2 uvFootprint2) {
     constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear, mip_filter::none);
     const float2 size = float2(tex.get_width(), tex.get_height());
     const float2 footprint2 = uvFootprint2 * size * size;
@@ -452,10 +388,10 @@ static half2 sampleFullFramePlane(texture2d<half> tex, float2 uv, float eyeStart
     const float2 strength = fade * (1.0f - smoothstep(float2(0.85f * 0.85f), float2(0.95f * 0.95f), footprint2));
 
     // Texture clamp alone allows taps to cross the internal eye boundary.
-    const float first = eyeStart * size.x + 0.5f;
-    const float last = (eyeStart + 0.5f) * size.x - 0.5f;
-    float2 pos = uv * size;
-    pos.x = clamp(pos.x, first, last);
+    const float2 limit = videoLimit(size);
+    const float first = (eyeStart > 0.0f ? size.x - limit.x : 0.0f) + 0.5f;
+    const float last = (eyeStart > 0.0f ? size.x : limit.x) - 0.5f;
+    const float2 pos = clamp(uv * size, float2(first, 0.5f), float2(last, limit.y - 0.5f));
     if (all(strength == 0.0f)) return tex.sample(s, pos).rg;
 
     // Preserve full cubic in both axes. Limit new lobes as we approach
@@ -468,7 +404,7 @@ static half2 sampleFullFramePlane(texture2d<half> tex, float2 uv, float eyeStart
     const float2 a = 0.5f * strength * f * (1.0f - f);
     const float2 middle = 1.0f + a;
     float2 center = base + (f + a * (3.0f * f - 1.0f)) / middle;
-    center.x = clamp(center.x, first, last);
+    center = clamp(center, float2(first, 0.5f), float2(last, limit.y - 0.5f));
     const half2 value = tex.sample(s, center).rg;
     half2 correction = half2(0.0h);
     if (strength.x > 0.0f) {
@@ -478,8 +414,8 @@ static half2 sampleFullFramePlane(texture2d<half> tex, float2 uv, float eyeStart
                                         half(f.x), half(a.x * middle.y), amount);
     }
     if (strength.y > 0.0f) {
-        const float2 lo = float2(center.x, base.y - 1.0f);
-        const float2 hi = float2(center.x, base.y + 2.0f);
+        const float2 lo = float2(center.x, max(0.5f, base.y - 1.0f));
+        const float2 hi = float2(center.x, min(limit.y - 0.5f, base.y + 2.0f));
         correction += limitedCorrection(value, tex.sample(s, lo).rg, tex.sample(s, hi).rg,
                                         half(f.y), half(a.y * middle.x), amount);
     }
@@ -499,45 +435,33 @@ static float casLuma(float c, float n, float s, float w, float e) {
     return clamp(sqrt(max(0.0f, linear)), lo, hi);
 }
 
-static half sharpenFullFrame(texture2d<half> tex, float2 uv, float eyeStart, float2 uvFootprint2, half luma) {
+static half sharpenVideo(texture2d<half> tex, float2 uv, float eyeStart, float2 uvFootprint2, half luma) {
     constexpr sampler samp(coord::pixel, address::clamp_to_edge, filter::linear, mip_filter::none);
     const float2 size = float2(tex.get_width(), tex.get_height());
     const float2 footprint2 = uvFootprint2 * size * size;
     // Avoid amplifying aliasing where the compositor keeps fewer samples than the stream supplies.
     const float fade = 1.0f - smoothstep(1.0f, 1.125f * 1.125f, max(footprint2.x, footprint2.y));
     if (fade <= 0.0f) return luma;
-    const float first = eyeStart * size.x + 0.5f;
-    const float last = (eyeStart + 0.5f) * size.x - 0.5f;
-    const float2 p = clamp(uv * size, float2(first, 0.5f), float2(last, size.y - 0.5f));
+    const float2 limit = videoLimit(size);
+    const float first = (eyeStart > 0.0f ? size.x - limit.x : 0.0f) + 0.5f;
+    const float last = (eyeStart > 0.0f ? size.x : limit.x) - 0.5f;
+    const float2 p = clamp(uv * size, float2(first, 0.5f), float2(last, limit.y - 0.5f));
     const float n = tex.sample(samp, p - float2(0.0f, 1.0f)).r;
-    const float s = tex.sample(samp, p + float2(0.0f, 1.0f)).r;
+    const float s = tex.sample(samp, float2(p.x, min(limit.y - 0.5f, p.y + 1.0f))).r;
     const float w = tex.sample(samp, float2(max(first, p.x - 1.0f), p.y)).r;
     const float e = tex.sample(samp, float2(min(last, p.x + 1.0f), p.y)).r;
     return half(mix(float(luma), casLuma(float(luma), n, s, w, e), CAS_BLEND * fade));
 }
 
 half4 videoFrameBiPlanar(float2 texCoord, float eyeStart, texture2d<half> in_tex_y, texture2d<half> in_tex_uv, bool sharpen) {
-    half4 ycbcr;
-    float2 uvFootprint2 = float2(0.0f);
-    if (ADAPTIVE_FULL_FRAME && !FFR_ENABLED) {
-        // Row lengths of the UV Jacobian. Unlike fwidth, these stay constant
-        // under a pure rotation of the output sampling axes.
-        const float2 dx = dfdx(texCoord), dy = dfdy(texCoord);
-        uvFootprint2 = dx * dx + dy * dy;
-        const half y = sampleFullFramePlane(in_tex_y, texCoord, eyeStart, uvFootprint2).r;
-        const half2 cbcr = sampleFullFramePlane(in_tex_uv, texCoord, eyeStart, uvFootprint2);
-        ycbcr = half4(y, cbcr, 1.0h);
-    } else {
-        const float2 sampleCoord = FFR_ENABLED ? decompressAxisAlignedCoord(texCoord) : texCoord;
-        constexpr sampler colorSampler(mip_filter::none, mag_filter::linear, min_filter::linear);
-        const float2 lumaSize = float2(in_tex_y.get_width(), in_tex_y.get_height());
-        const float2 lumaFootprint = fwidth(sampleCoord) * lumaSize;
-        const bool stretched = max(lumaFootprint.x, lumaFootprint.y) < 0.9;
-        half4 ySample = stretched ? sampleCatmullRom5(in_tex_y, sampleCoord) : in_tex_y.sample(colorSampler, sampleCoord);
-        half4 uvSample = sampleCatmullRom5(in_tex_uv, sampleCoord);
-        ycbcr = half4(ySample.r, uvSample.rg, 1.0f);
-    }
-    
+    const float2 uv = videoUV(texCoord, eyeStart);
+    // Differentiate the packed UV before clamping. Each plane measures its own footprint.
+    const float2 dx = dfdx(uv), dy = dfdy(uv);
+    const float2 uvFootprint2 = dx * dx + dy * dy;
+    const half y = sampleVideoPlane(in_tex_y, uv, eyeStart, uvFootprint2).r;
+    const half2 cbcr = sampleVideoPlane(in_tex_uv, uv, eyeStart, uvFootprint2);
+    half4 ycbcr = half4(y, cbcr, 1.0h);
+
     const matrix_half4x4 transform = matrix_half4x4(
         half4(ENCODING_YUV_TRANSFORM_0),
         half4(ENCODING_YUV_TRANSFORM_1),
@@ -545,30 +469,23 @@ half4 videoFrameBiPlanar(float2 texCoord, float eyeStart, texture2d<half> in_tex
         half4(ENCODING_YUV_TRANSFORM_3)
     );
     
-    if (ADAPTIVE_FULL_FRAME && !FFR_ENABLED && sharpen) {
+    if (sharpen) {
         // Keyed transparency uses the original sample. The extra color
         // conversion drops out when the pipeline has no key.
         const half3 keyColor = CHROMAKEY_ENABLED ? NonlinearToLinearRGB_half((transform * ycbcr).rgb) : half3(0.0h);
-        ycbcr.r = sharpenFullFrame(in_tex_y, texCoord, eyeStart, uvFootprint2, ycbcr.r);
+        ycbcr.r = sharpenVideo(in_tex_y, uv, eyeStart, uvFootprint2, ycbcr.r);
         return videoFrameFragmentShader_common(NonlinearToLinearRGB_half((transform * ycbcr).rgb), keyColor);
     }
     return videoFrameFragmentShader_common(NonlinearToLinearRGB_half((transform * ycbcr).rgb));
 }
 
-half3 videoFrameSampleSecretYpCbCrFormats(float2 texCoord, texture2d<half> in_tex_y) {
-    
-    float2 sampleCoord;
-    if (FFR_ENABLED) {
-        sampleCoord = decompressAxisAlignedCoord(texCoord);
-    } else {
-        sampleCoord = texCoord;
-    }
-    
-    constexpr sampler colorSampler(mip_filter::none,
-                                   mag_filter::linear,
-                                   min_filter::linear);
-    
-    return in_tex_y.sample(colorSampler, sampleCoord).rgb;
+half3 videoFrameSampleSecretYpCbCrFormats(float2 texCoord, float eyeStart, texture2d<half> tex) {
+    constexpr sampler s(mip_filter::none, mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    const float2 size = float2(tex.get_width(), tex.get_height());
+    const float2 limit = videoLimit(size);
+    const float2 origin = float2(eyeStart > 0.0f ? size.x - limit.x : 0.0f, 0.0f);
+    const float2 p = clamp(videoUV(texCoord, eyeStart) * size, origin + 0.5f, origin + limit - 0.5f);
+    return tex.sample(s, p / size).rgb;
 }
 
 fragment half4 videoFrameFragmentShader_YpCbCrBiPlanar(ColorInOut in [[stage_in]], texture2d<half> in_tex_y, texture2d<half> in_tex_uv,
@@ -577,7 +494,7 @@ fragment half4 videoFrameFragmentShader_YpCbCrBiPlanar(ColorInOut in [[stage_in]
 }
 
 fragment half4 videoFrameFragmentShader_SecretYpCbCrFormats(ColorInOut in [[stage_in]], texture2d<half> in_tex_y) {
-    return videoFrameFragmentShader_common(videoFrameSampleSecretYpCbCrFormats(in.texCoord, in_tex_y));
+    return videoFrameFragmentShader_common(videoFrameSampleSecretYpCbCrFormats(in.texCoord, in.eyeStart, in_tex_y));
 }
 
 // The ring outside the declared frame (videoFrameBorderVertexShader): the same pixel's key mask, but black. Opaque black where the frame's edge is
@@ -588,7 +505,7 @@ fragment half4 videoFrameBorderFragmentShader_YpCbCrBiPlanar(ColorInOut in [[sta
 }
 
 fragment half4 videoFrameBorderFragmentShader_SecretYpCbCrFormats(ColorInOut in [[stage_in]], texture2d<half> in_tex_y) {
-    return half4(0.0h, 0.0h, 0.0h, videoFrameFragmentShader_common(videoFrameSampleSecretYpCbCrFormats(in.texCoord, in_tex_y)).a);
+    return half4(0.0h, 0.0h, 0.0h, videoFrameFragmentShader_common(videoFrameSampleSecretYpCbCrFormats(in.texCoord, in.eyeStart, in_tex_y)).a);
 }
 
 fragment float4 videoFrameDepthFragmentShader(ColorInOut in [[stage_in]], texture2d<float> in_tex_y, texture2d<float> in_tex_uv) {

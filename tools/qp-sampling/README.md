@@ -1,4 +1,8 @@
-# QP-map sampling experiment for AirFrameXR visionOS 2.1.0
+# AirFrameXR visionOS 2.1.1 video sampling
+
+The streamer can reduce peripheral resolution before encoding. Both layouts use the same bi-planar filter and live CAS. When the stream enables ALVR foveated encoding, the shader first inverts the two axis curves. It measures derivatives in the resulting video coordinates, then limits taps to the active part of each eye. Hardware display foveation remains independent. The older measurements below cover unwarped video only.
+
+Run `bash tools/qp-sampling/check-warp.sh` from the client root to check alignment against the streamer and the unwarped case. On a headset compare text, motion and edge shimmer at the same refresh rate and delivered bitrate. Check both eye seams, keyed borders and CAS off/on. Capture GPU timings before judging cost.
 
 **Try Trade-off Sharp first.** With this example's field of view and 3424 × 3200 source pixels per eye, the saved Vision Pro rate map predicts almost one source texel per center sample horizontally and 0.876 vertically. The old filter applies bilinear interpolation on both axes. The experiment keeps that horizontal kernel and sharpens the vertical reconstruction. A CPU replay of compressed frames at approximately this scale improved luma PSNR by a median of **0.56 dB**. The GPU cost and visible effect on Vision Pro are still open.
 
@@ -36,7 +40,7 @@ The patch applied cleanly twice with the existing 2.1.0 core patches. The Rust u
 The base is client `feb0d95`. The shader switch `ADAPTIVE_FULL_FRAME` in `ALVRClient/Shaders.metal` defaults to true on this experimental branch. Set it to false and rebuild for the 2.1.0 filter.
 
 - The PC still assigns QP deltas. There is no UV warp, QP lookup on the headset, extra pass, additional texture or change to the stream. The client samples the existing VideoToolbox planes. Apple's destination rasterization rate map, pose, timing and color conversion stay in place. Physical panel density is unchanged.
-- The shader applies to unwarped `YpCbCrBiPlanar` video, including ordinary full frames. The wire layout does not distinguish those from QP-map frames here. Warped FFR and `SecretYpCbCrFormats` keep their previous filters.
+- The test data covers unwarped `YpCbCrBiPlanar` video. The wire layout does not distinguish ordinary full frames from QP-map frames here. The packed format retains bilinear filtering.
 - Each plane uses its actual dimensions. The two row lengths of the UV Jacobian measure the source texels per output sample along X and Y. These lengths are invariant under a rotation of the sampling basis. The old luma decision uses the largest component of `fwidth`, which also varies with rotation.
 - Each axis fades from cubic to linear over 0.85–0.95 texels per sample. A second fade at 1.0–1.125 on the larger axis suppresses cubic correction under strong minification. Each plane requests one, three or five bilinear samples. This remains a reconstruction filter with no extra antialiasing for strong minification.
 - A limiter reuses the outer samples to suppress new halos. It fades in over 0.85–0.90 on the larger axis. Applying it everywhere increased error on smooth Balanced patterns, so full two-axis enlargement retains the existing five-tap kernel. The vertex identifies the eye even at the shared texture boundary. Each horizontal lookup stays inside that eye, including the chroma-key border.
@@ -90,7 +94,7 @@ python -B tools/qp-sampling/probe.py "$host" "$out/check"
 
 ## Headset comparison
 
-1. For CAS alone use a single adaptive build and toggle the headset checkbox live. To compare reconstruction alone, disable CAS and compare both values of `ADAPTIVE_FULL_FRAME` in builds with identical Xcode settings. Check a GPU capture for the bi-planar fragment function, disabled FFR, the expected plane dimensions and the footprint around the optical axis.
+1. For CAS alone use a single adaptive build and toggle the headset checkbox live. To compare reconstruction alone, disable CAS and compare 2.1.0 and 2.1.1 with identical Xcode settings. Check a GPU capture for the bi-planar fragment function, disabled FFR, the expected plane dimensions and the footprint around the optical axis.
 2. Hold the PC QP map, delivered bitrate, resolution, field of view, scene, refresh rate and frame generation fixed. Alternate baseline and candidate after warming up. Repeat with Balanced.
 3. Inspect horizontal text strokes, tilted grids during head roll, peripheral color edges, stereo boundaries and the keyed desktop border. Watch for shimmer, halos and transitions between filter regions.
 4. Compare median and p95 GPU duration for the video draw, whole-frame GPU duration, missed presentations and thermal behavior. Check actual deadline misses before adopting the candidate. Revert the switch if the added work at center costs frame pacing or if color or text quality regresses.

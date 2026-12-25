@@ -22,16 +22,14 @@ to Metal luma sampling. Copyright (c) 2017-2019 Advanced Micro Devices, Inc. See
 
 ## What this fork adds
 
-The picture section includes the local QP-map experiment.
-
 **Picture**
 
 - Metal renderer only. The RealityKit renderer and its options are removed, so there is one code path to tune.
-- On this experimental branch the unwarped bi-planar video path, including QP-map, reconstructs luma and chroma per axis.
+- Full-frame QP-map and warped bi-planar video share the same adaptive luma and chroma reconstruction.
   The Vision Pro **Sharpen in headset** checkbox on the streamer's field-of-view card toggles a light CAS correction
   during streaming. The PC's sharpening slider is independent. Leave it at zero for a headset comparison.
   The client starts with CAS off until the first valid message. AirFrameXR sends on by default.
-  Warped and packed video retain their previous filtering. See the [sampling experiment](tools/qp-sampling/README.md).
+  The optional warp uses one inverse coordinate lookup in the video pass. Packed video uses bilinear sampling. See the [sampling tests](tools/qp-sampling/README.md).
 - Field of view: the app declares the frustum the compositor asks for, as the stock app does at FoV Scale 1, so an
   uncalibrated wearer sees the whole panel. The wearer's own rectangle is set on the PC (the streamer's FOV card or
   the Vision Pro profile, 0.97 / 0.71 / 0.69 / 0.63) and only changes what the game renders. 1.2.0 to 1.3.1 cut the

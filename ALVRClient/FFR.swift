@@ -25,117 +25,40 @@ struct FoveationSettings: Codable {
     }
 }
 
-struct FoveationVars {
-    let enabled: Bool
-    
-    let targetEyeWidth: UInt32
-    let targetEyeHeight: UInt32
-    let optimizedEyeWidth: UInt32
-    let optimizedEyeHeight: UInt32
+struct Warp {
+    let eyeRatio, center, shift, edgeRatio: SIMD2<Float>
 
-    let eyeWidthRatio: Float
-    let eyeHeightRatio: Float
-
-    let centerSizeX: Float
-    let centerSizeY: Float
-    let centerShiftX: Float
-    let centerShiftY: Float
-    let edgeRatioX: Float
-    let edgeRatioY: Float
+    init?(_ event: StreamingStarted_Body, _ settings: FoveationSettings?) {
+        guard let s = settings else { return nil }
+        let pixels = SIMD2(Float(event.view_width), Float(event.view_height))
+        let size = SIMD2(s.centerSizeX, s.centerSizeY)
+        let offset = SIMD2(s.centerShiftX, s.centerShiftY)
+        edgeRatio = SIMD2(s.edgeRatioX, s.edgeRatioY)
+        // FFR.cpp promotes to double for alignment, then stores float results.
+        let step = SIMD2<Double>(edgeRatio) * 2
+        let edge = SIMD2<Double>(pixels - size * pixels)
+        let snapped = (edge / step).rounded(.up) * step
+        center = SIMD2<Float>(1 - snapped / SIMD2<Double>(pixels))
+        let aligned = pixels - center * pixels
+        let steps = (SIMD2<Double>(offset * aligned) / step).rounded(.up)
+        shift = SIMD2<Float>(steps * step / SIMD2<Double>(aligned.replacing(with: 1, where: aligned .== 0)))
+        let c = SIMD2<Double>(center)
+        let length = SIMD2<Float>(c + (1 - c) / SIMD2<Double>(edgeRatio)) * pixels
+        eyeRatio = length / ((length / 32).rounded(.up) * 32)
+    }
 }
 
-struct FFR {
-    private init() {}
-    
-    public static func calculateFoveationVars(alvrEvent: StreamingStarted_Body, foveationSettings: FoveationSettings?) -> FoveationVars {
-        guard let settings = foveationSettings else {
-            return FoveationVars(
-                enabled: false,
-                targetEyeWidth: 0,
-                targetEyeHeight: 0,
-                optimizedEyeWidth: 0,
-                optimizedEyeHeight: 0,
-                eyeWidthRatio: 0,
-                eyeHeightRatio: 0,
-                centerSizeX: 0,
-                centerSizeY: 0,
-                centerShiftX: 0,
-                centerShiftY: 0,
-                edgeRatioX: 0,
-                edgeRatioY: 0
-            )
+extension MTLFunctionConstantValues {
+    func setWarp(_ warp: Warp?) {
+        var enabled = warp != nil
+        setConstantValue(&enabled, type: .bool, index: ALVRFunctionConstant.ffrEnabled.rawValue)
+        func vector(_ value: SIMD2<Float>, _ key: ALVRFunctionConstant) {
+            var v = value
+            setConstantValue(&v, type: .float2, index: key.rawValue)
         }
-
-        let targetEyeWidth = Float(alvrEvent.view_width)
-        let targetEyeHeight = Float(alvrEvent.view_height)
-        
-        let centerSizeX = settings.centerSizeX
-        let centerSizeY = settings.centerSizeY
-        let centerShiftX = settings.centerShiftX
-        let centerShiftY = settings.centerShiftY
-        let edgeRatioX = settings.edgeRatioX
-        let edgeRatioY = settings.edgeRatioY
-
-        let edgeSizeX = targetEyeWidth - centerSizeX * targetEyeWidth
-        let edgeSizeY = targetEyeHeight - centerSizeY * targetEyeHeight
-
-        let centerSizeXAligned = 1 - ceil(edgeSizeX / (edgeRatioX * 2)) * (edgeRatioX * 2) / targetEyeWidth
-        let centerSizeYAligned = 1 - ceil(edgeSizeY / (edgeRatioY * 2)) * (edgeRatioY * 2) / targetEyeHeight
-
-        let edgeSizeXAligned = targetEyeWidth - centerSizeXAligned * targetEyeWidth
-        let edgeSizeYAligned = targetEyeHeight - centerSizeYAligned * targetEyeHeight
-
-        let centerShiftXAligned = ceil(centerShiftX * edgeSizeXAligned / (edgeRatioX * 2)) * (edgeRatioX * 2) / edgeSizeXAligned
-        let centerShiftYAligned = ceil(centerShiftY * edgeSizeYAligned / (edgeRatioY * 2)) * (edgeRatioY * 2) / edgeSizeYAligned
-
-        let foveationScaleX = (centerSizeXAligned + (1 - centerSizeXAligned) / edgeRatioX)
-        let foveationScaleY = (centerSizeYAligned + (1 - centerSizeYAligned) / edgeRatioY)
-
-        let optimizedEyeWidth = foveationScaleX * targetEyeWidth
-        let optimizedEyeHeight = foveationScaleY * targetEyeHeight
-
-        // round the frame dimensions to a number of pixel multiple of 32 for the encoder
-        let optimizedEyeWidthAligned = UInt32(ceil(optimizedEyeWidth / 32) * 32)
-        let optimizedEyeHeightAligned = UInt32(ceil(optimizedEyeHeight / 32) * 32)
-        
-        let eyeWidthRatioAligned = optimizedEyeWidth / Float(optimizedEyeWidthAligned)
-        let eyeHeightRatioAligned = optimizedEyeHeight / Float(optimizedEyeHeightAligned)
-        
-        return FoveationVars(
-            enabled: true,
-            targetEyeWidth: alvrEvent.view_width,
-            targetEyeHeight: alvrEvent.view_height,
-            optimizedEyeWidth: optimizedEyeWidthAligned,
-            optimizedEyeHeight: optimizedEyeHeightAligned,
-            eyeWidthRatio: eyeWidthRatioAligned,
-            eyeHeightRatio: eyeHeightRatioAligned,
-            centerSizeX: centerSizeXAligned,
-            centerSizeY: centerSizeYAligned,
-            centerShiftX: centerShiftXAligned,
-            centerShiftY: centerShiftYAligned,
-            edgeRatioX: edgeRatioX,
-            edgeRatioY: edgeRatioY
-        )
-        
-    }
-    
-    public static func makeFunctionConstants(_ vars: FoveationVars) -> MTLFunctionConstantValues {
-        let constants = MTLFunctionConstantValues()
-        var boolValue = vars.enabled
-        constants.setConstantValue(&boolValue, type: .bool, index: ALVRFunctionConstant.ffrEnabled.rawValue)
-        
-        var float2Value: [Float32] = [vars.eyeWidthRatio, vars.eyeHeightRatio]
-        constants.setConstantValue(&float2Value, type: .float2, index: ALVRFunctionConstant.ffrCommonShaderEyeSizeRatio.rawValue)
-        
-        float2Value = [vars.centerSizeX, vars.centerSizeY]
-        constants.setConstantValue(&float2Value, type: .float2, index: ALVRFunctionConstant.ffrCommonShaderCenterSize.rawValue)
-        
-        float2Value = [vars.centerShiftX, vars.centerShiftY]
-        constants.setConstantValue(&float2Value, type: .float2, index: ALVRFunctionConstant.ffrCommonShaderCenterShift.rawValue)
-        
-        float2Value = [vars.edgeRatioX, vars.edgeRatioY]
-        constants.setConstantValue(&float2Value, type: .float2, index: ALVRFunctionConstant.ffrCommonShaderEdgeRatio.rawValue)
-        
-        return constants
+        vector(warp?.eyeRatio ?? .one, .ffrCommonShaderEyeSizeRatio)
+        vector(warp?.center ?? .one, .ffrCommonShaderCenterSize)
+        vector(warp?.shift ?? .zero, .ffrCommonShaderCenterShift)
+        vector(warp?.edgeRatio ?? .one, .ffrCommonShaderEdgeRatio)
     }
 }
