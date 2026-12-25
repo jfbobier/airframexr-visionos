@@ -1,0 +1,105 @@
+name: Linux harness
+
+# The client's protocol layer on Linux, with no Mac and no headset (tools/protocol-harness/README.md): the real
+# EventHandler.swift (event loop, decoder lifecycle, frame pick, reconnects) against stand-ins for Apple's frameworks,
+# a scripted client_core and streamer, plus the field-of-view, proximity and warp checks where the branch has them.
+# Not covered: Renderer.swift and the Metal shaders. The Xcode build (build.yml) compiles those.
+#
+# Push and pull request: the build, the checks and a quick set of scenarios (a few minutes). A push runs it only on a
+# branch that carries this file. "Run workflow" (on main) takes a ref, so a branch without the file can be checked too,
+# and a suite: full runs every scenario (about 16 minutes: each runs in real time).
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to check (empty = the branch the run starts from)
+        required: false
+        default: ''
+      suite:
+        description: quick (build, checks, 8 scenarios) or full (every scenario)
+        type: choice
+        options: [quick, full]
+        default: quick
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harness-${{ github.ref }}-${{ inputs.ref }}-${{ inputs.suite }}
+  cancel-in-progress: true
+
+env:
+  SWIFT_VERSION: 6.4.2
+  # present on main and on the 2.1 branches; each one covers a different path (start, stalls, loss, restart, decoder, pacing, rate switch)
+  QUICK_SCENARIOS: cold_idle_to_game stall_6s net_stall_2s loss_3s restart decoder_dies pace_paced_100 sw_100_90_s80
+
+jobs:
+  harness:
+    name: Protocol harness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Swift toolchain from cache
+        id: swift-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/swift
+          key: swift-${{ env.SWIFT_VERSION }}-ubuntu24.04
+
+      - name: Swift toolchain download (swift.org, Ubuntu 24.04)
+        if: steps.swift-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/swift
+          url="https://download.swift.org/swift-${SWIFT_VERSION}-release/ubuntu2404/swift-${SWIFT_VERSION}-RELEASE/swift-${SWIFT_VERSION}-RELEASE-ubuntu24.04.tar.gz"
+          curl -fsSL "$url" | tar -xz -C ~/swift --strip-components=1
+
+      - name: Toolchain dependencies and version
+        run: |
+          # swift.org's list for Ubuntu 24.04; most are already on the runner image
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libcurl4-openssl-dev libedit2 libncurses-dev libpython3-dev libsqlite3-0 libxml2-dev libz3-dev zlib1g-dev > /dev/null
+          echo "SWIFTC=$HOME/swift/usr/bin/swiftc" >> "$GITHUB_ENV"
+          "$HOME/swift/usr/bin/swiftc" --version
+
+      - name: Build
+        run: tools/protocol-harness/build.sh
+
+      - name: Field-of-view check
+        if: hashFiles('tools/protocol-harness/fov_check.sh') != ''
+        run: tools/protocol-harness/fov_check.sh
+
+      - name: Proximity check
+        if: hashFiles('tools/protocol-harness/chaperone_check.sh') != ''
+        run: tools/protocol-harness/chaperone_check.sh
+
+      - name: Warp vectors
+        if: hashFiles('tools/qp-sampling/check-warp.sh') != ''
+        run: bash tools/qp-sampling/check-warp.sh
+
+      - name: Scenarios
+        env:
+          SUITE: ${{ inputs.suite || 'quick' }}
+        run: |
+          # run.sh exits with the number of failed scenarios and prints one line per scenario
+          if [ "$SUITE" = full ]; then
+            tools/protocol-harness/run.sh --out "$RUNNER_TEMP/harness"
+          else
+            tools/protocol-harness/run.sh --out "$RUNNER_TEMP/harness" $QUICK_SCENARIOS
+          fi
+
+      - name: Scenario logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: harness-results-${{ github.run_id }}
+          path: ${{ runner.temp }}/harness
+          if-no-files-found: ignore
+          retention-days: 14
