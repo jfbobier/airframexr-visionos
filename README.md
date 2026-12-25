@@ -1,11 +1,14 @@
 # AirFrameXR client for Apple Vision Pro
 
-The visionOS client of [AirFrameXR](https://github.com/jfbobier/AirFrameXR), wireless PC VR for NVIDIA cards: the
-PC runs the game through AirFrameXR's OpenXR runtime (frame generation, foveated encoding, NVENC), streams it with
-the ALVR v20 protocol, and this app shows it on the Vision Pro with hand and PlayStation VR2 Sense controller
-tracking.
+[AirFrameXR](https://github.com/jfbobier/AirFrameXR) streams PC VR games wirelessly to Apple Vision Pro.
+The PC runs the game through AirFrameXR's OpenXR runtime, handles frame generation, uses NVIDIA NVENC
+for video encoding and streams the picture over ALVR v20. This visionOS client displays it and sends back
+head tracking and input from PlayStation VR2 Sense controllers, a Steam Controller or a gamepad.
 
 This experimental branch is based on the 2.1.0 client. The version notes below describe earlier releases.
+
+[How the visionOS client works](docs/ARCHITECTURE.md) follows a frame from the PC to the headset and explains
+how the client handles tracking, Metal rendering, proximity warnings and reconnects.
 
 ## Credits
 
