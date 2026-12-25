@@ -167,11 +167,35 @@ class EventHandler: ObservableObject {
     #endif
     private var tickDropsReported = 0
 
+    // The headset's own render cost over the same window (2.1.1, with the render quality at its ceiling): GPU time of each streamed frame's
+    // command buffer and how many finished after their presentation time. Written from Metal's completion handlers, read by the render thread.
+    private let renderStatsLock = NSLock()
+    private var renderCount = 0, renderLate = 0
+    private var renderGpuSum = 0.0, renderGpuMax = 0.0
+    private var renderWindows = 0   // tick windows sent in this stream (render thread)
+
+    func recordRender(gpuMs: Double, late: Bool) {
+        renderStatsLock.lock()
+        renderCount += 1
+        if late { renderLate += 1 }
+        if gpuMs > 0 && gpuMs < 1000 { renderGpuSum += gpuMs; renderGpuMax = max(renderGpuMax, gpuMs) }
+        renderStatsLock.unlock()
+    }
+
+    /// (frames, finished late, mean GPU ms, max GPU ms) since the last call, and a new window
+    private func takeRenderStats() -> (Int, Int, Double, Double) {
+        renderStatsLock.lock()
+        defer { renderCount = 0; renderLate = 0; renderGpuSum = 0; renderGpuMax = 0; renderStatsLock.unlock() }
+        return (renderCount, renderLate, renderCount > 0 ? renderGpuSum / Double(renderCount) : 0, renderGpuMax)
+    }
+
     /// Render thread, once per tick after the pick: sends the window when 10 s have passed.
     func reportTicksIfDue(streaming: Bool) {
         let now = CACurrentMediaTime()
         if !streaming {
             tickFresh = 0; tickResubmit = 0; tickReprojected = 0; tickNone = 0; tickWindowStart = 0
+            _ = takeRenderStats()
+            renderWindows = 0
             return
         }
         if tickWindowStart == 0 { tickWindowStart = now; return }
@@ -185,9 +209,18 @@ class EventHandler: ObservableObject {
         savedEndpoints = 0
         #endif
         objc_sync_exit(frameQueueLock)
-        let line = String(format: "va_ticks {\"v\":1,\"client\":\"visionos\",\"t\":%.2f,\"ticks\":%d,\"fresh\":%d,\"resubmit\":%d,\"reprojected\":%d,\"none\":%d,\"drops\":%d}",
-                          dt, ticks, tickFresh, tickResubmit, tickReprojected, tickNone, drops - tickDropsReported)
+        // the render cost rides in the same line (a streamer that does not know the fields ignores them)
+        let (rendered, late, gpuMean, gpuMax) = takeRenderStats()
+        let line = String(format: "va_ticks {\"v\":1,\"client\":\"visionos\",\"t\":%.2f,\"ticks\":%d,\"fresh\":%d,\"resubmit\":%d,\"reprojected\":%d,\"none\":%d,\"drops\":%d,\"gpu_mean_ms\":%.2f,\"gpu_max_ms\":%.2f,\"late\":%d}",
+                          dt, ticks, tickFresh, tickResubmit, tickReprojected, tickNone, drops - tickDropsReported, gpuMean, gpuMax, late)
         tickDropsReported = drops
+        // and in a line of its own, which the streamer's log shows as it is: once about 30 s into the stream, and in any window where a frame
+        // finished after its presentation time (not every 10 s: the client forwards only error-level lines)
+        renderWindows += 1
+        if late > 0 || renderWindows == 3 {
+            streamLog(String(format: "headset render (%.0f s): %d frames, GPU mean %.2f ms, max %.2f ms, %d finished after their presentation time",
+                             dt, rendered, gpuMean, gpuMax, late))
+        }
         #if AIRFRAMEXR_TELEMETRY
         streamLog("policy window \(dt)s retained_real=\(saved)")
         #endif

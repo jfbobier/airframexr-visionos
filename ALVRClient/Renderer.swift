@@ -182,7 +182,7 @@ class Renderer {
         self.layerRenderer = layerRenderer
 #if XCODE_BETA_26
         if #available(visionOS 26.0, *) {
-            //self.layerRenderer?.renderQuality = .init(1.0)
+            // the running render quality is asked once the layer runs: MetalClientSystem.applyRenderQuality
         }
 #endif
 
@@ -689,6 +689,20 @@ class Renderer {
         
     }
 
+    private var loggedPhysicalSize = MTLSize(width: 0, height: 0, depth: 0)
+    private var drawableSizeLogs = 0
+
+    /// One line when the drawable's physical size changes (the render quality ramps over a short time after it is set), at most 20 per run:
+    /// says which quality the frames are really drawn at.
+    private func logDrawableSize(_ drawable: LayerRenderer.Drawable) {
+        guard drawableSizeLogs < 20, let map = drawable.rasterizationRateMaps.first else { return }
+        let p = map.physicalSize(layer: 0)
+        if p.width == loggedPhysicalSize.width && p.height == loggedPhysicalSize.height { return }
+        loggedPhysicalSize = p
+        drawableSizeLogs += 1
+        EventHandler.shared.streamLog("drawable eye 0: screen \(map.screenSize.width) x \(map.screenSize.height), physical \(p.width) x \(p.height)")
+    }
+
     // Render the frame, only used in MetalClientSystem renderer.
     func renderFrame() {
         /// Per frame updates hare
@@ -760,7 +774,7 @@ class Renderer {
                 return
             }
             mainDrawable = drawables[0]
-            //print(drawable.rasterizationRateMaps[0].screenSize, drawable.rasterizationRateMaps[0].physicalSize(layer: 0))
+            logDrawableSize(mainDrawable)
         }
         else {
             guard let _drawable = frame.queryDrawable() else {
@@ -941,7 +955,12 @@ class Renderer {
         
         let deviceAnchor = WorldTracker.shared.worldTracking.queryDeviceAnchor(atTimestamp: vsyncTime)
         
+        let timedRender = renderingStreaming
         commandBuffer.addCompletedHandler { (_ commandBuffer)-> Swift.Void in
+            if timedRender {
+                let doneNs = UInt64(CACurrentMediaTime() * Double(NSEC_PER_SEC))
+                EventHandler.shared.recordRender(gpuMs: (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * 1000.0, late: doneNs > vsyncTimeNs)
+            }
             if EventHandler.shared.alvrInitialized, let submitted = queuedFrame, EventHandler.shared.markSubmitted(submitted.timestamp) {
                 let currentTimeNs = UInt64(CACurrentMediaTime() * Double(NSEC_PER_SEC))
                 

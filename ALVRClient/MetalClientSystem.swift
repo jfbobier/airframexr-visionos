@@ -55,10 +55,28 @@ class MetalClientSystem {
         }
     }
     
+    /// The ceiling (ALVRClientApp, maxRenderQuality 1) only sizes the drawable textures; the quality actually rendered starts at the device's
+    /// default: 1888 x 1792 physical per eye against 2496 x 2432 at 1.0 (Renderer.renderFrame), the periphery the softer for it. Asked once the
+    /// layer runs (2.1.1, owner: the headset GPU has room; the 10 s "headset render" line says how much is used).
+    func applyRenderQuality() {
+#if XCODE_BETA_26
+        if #available(visionOS 26.0, *) {
+            guard ContentStageConfiguration.renderQualityCeiling else {
+                EventHandler.shared.streamLog("render quality left at \(layerRenderer.renderQuality) (no ceiling configured: no foveation)")
+                return
+            }
+            let before = layerRenderer.renderQuality
+            layerRenderer.renderQuality = .init(1.0)   // the ceiling ALVRClientApp configures
+            EventHandler.shared.streamLog("render quality \(before) -> \(layerRenderer.renderQuality) (ceiling \(layerRenderer.configuration.maxRenderQuality))")
+        }
+#endif
+    }
+
     func renderLoop() {
-    
+
         layerRenderer.waitUntilRunning()
-        
+        applyRenderQuality()
+
         EventHandler.shared.handleHeadsetRemovedOrReentry()
         let timeSinceLastLoop = CACurrentMediaTime()
         while EventHandler.shared.renderStarted {

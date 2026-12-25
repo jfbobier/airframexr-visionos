@@ -13,6 +13,11 @@ import SwiftUI
 import CompositorServices
 
 struct ContentStageConfiguration: CompositorLayerConfiguration {
+    /// The render quality ceiling was configured on the layer (visionOS 26, foveation available). MetalClientSystem asks for the running quality
+    /// only then: a running quality above a ceiling that was never configured aborts inside Compositor Services (Klepton's note: the simulator,
+    /// which has no foveation).
+    static var renderQualityCeiling = false
+
     func makeConfiguration(capabilities: LayerRenderer.Capabilities, configuration: inout LayerRenderer.Configuration) {
         configuration.depthFormat = .depth32Float
         configuration.colorFormat = .bgra8Unorm_srgb
@@ -24,6 +29,7 @@ struct ContentStageConfiguration: CompositorLayerConfiguration {
         if #available(visionOS 26.0, *) {
             if foveationEnabled {
                 configuration.maxRenderQuality = .init(1.0)
+                ContentStageConfiguration.renderQualityCeiling = true
             }
             //configuration.drawableRenderContextRasterSampleCount = 1
         }
