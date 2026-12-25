@@ -15,6 +15,8 @@ using namespace metal;
 // QP-map and plain full-frame streams share the unwarped layout.
 // Set false for the 2.1.0 filter. FFR always uses the original filter.
 constant bool ADAPTIVE_FULL_FRAME = true;
+constant float CAS_SHARPNESS = 0.5f;
+constant float CAS_BLEND = 0.25f;
 
 typedef struct
 {
@@ -355,21 +357,23 @@ half chromaKeyMaskFromStreamer(half3 rgb) {
     return half(max(max(startMask.x, max(startMask.y, startMask.z)), max(endMask.x, max(endMask.y, endMask.z))));
 }
 
-half4 videoFrameFragmentShader_common(half3 color_in) {
+half4 videoFrameFragmentShader_common(half3 color_in, half3 key_in) {
     half3 color = EncodingNonlinearToLinearRGB_half(color_in, ENCODING_GAMMA);
+    // The unsharpened picture always drives opacity, including the border ring.
+    const half3 keyColor = CHROMAKEY_ENABLED ? EncodingNonlinearToLinearRGB_half(key_in, ENCODING_GAMMA) : color;
     
     half4 colorOut = half4(color.rgb, 1.0);
     // Keyed pixels are WRITTEN transparent (premultiplied zero), not discarded: a discarded fragment would leave whatever the render pass cleared
     // to in place. This pipeline does not blend, so the zero replaces the pixel and the compositor shows the room there: between games (the idle
     // colour), around the desktop mirror (its background is the idle colour), never in a game, which paints its own picture.
     if (CHROMAKEY_ENABLED && CHROMAKEY_MODE != 0) {
-        half mask = chromaKeyMaskFromStreamer(color.rgb);
+        half mask = chromaKeyMaskFromStreamer(keyColor);
         // Premultiplied alpha, as the compositor expects
         return half4(colorOut.rgb * mask, colorOut.a * mask);
     }
     else if (CHROMAKEY_ENABLED) {
         half4 chromaKeyHSV = half4(rgb2hsv(half3(CHROMAKEY_COLOR)), 1.0);
-        half4 newHSV = half4(rgb2hsv(color.rgb), 1.0);
+        half4 newHSV = half4(rgb2hsv(keyColor), 1.0);
         half mask = colorclose_hsv(newHSV.rgb, chromaKeyHSV.rgb, half2(CHROMAKEY_LERP_DIST_RANGE));
         if (mask <= 0.0) {
             return half4(0.0h);
@@ -394,6 +398,10 @@ half4 videoFrameFragmentShader_common(half3 color_in) {
     
     //technically not accurate, since sRGB is below 1.0, but it makes colors pop a bit
     //color = linearToDisplayP3 * color;
+}
+
+half4 videoFrameFragmentShader_common(half3 color) {
+    return videoFrameFragmentShader_common(color, color);
 }
 
 // Catmull-Rom (bicubic) sample with five bilinear fetches (the nine-tap form of M. Pettineo, "Filtering Textures" / the Jimenez
@@ -479,13 +487,43 @@ static half2 sampleFullFramePlane(texture2d<half> tex, float2 uv, float eyeStart
     return value + correction / half(1.0f - a.x * a.y);
 }
 
-half3 videoFrameSampleYpCbCrBiPlanar(float2 texCoord, float eyeStart, texture2d<half> in_tex_y, texture2d<half> in_tex_uv) {
+// Luma adaptation of AMD FidelityFX CAS, Copyright (c) 2017-2019 Advanced Micro Devices, Inc.
+// MIT license in LICENSE. Reuse the reconstructed center and approximate linear light with Y' squared.
+static float casLuma(float c, float n, float s, float w, float e) {
+    const float lo = min(c, min(min(n, s), min(w, e)));
+    const float hi = max(c, max(max(n, s), max(w, e)));
+    if (lo <= 0.0f || hi >= 1.0f || hi == lo) return c;
+    const float amplitude = sqrt(min(lo * lo, 1.0f - hi * hi) / max(hi * hi, 1.0e-6f));
+    const float weight = -amplitude / (8.0f - 3.0f * CAS_SHARPNESS);
+    const float linear = (c*c + weight * (n*n + s*s + w*w + e*e)) / (1.0f + 4.0f * weight);
+    return clamp(sqrt(max(0.0f, linear)), lo, hi);
+}
+
+static half sharpenFullFrame(texture2d<half> tex, float2 uv, float eyeStart, float2 uvFootprint2, half luma) {
+    constexpr sampler samp(coord::pixel, address::clamp_to_edge, filter::linear, mip_filter::none);
+    const float2 size = float2(tex.get_width(), tex.get_height());
+    const float2 footprint2 = uvFootprint2 * size * size;
+    // Avoid amplifying aliasing where the compositor keeps fewer samples than the stream supplies.
+    const float fade = 1.0f - smoothstep(1.0f, 1.125f * 1.125f, max(footprint2.x, footprint2.y));
+    if (fade <= 0.0f) return luma;
+    const float first = eyeStart * size.x + 0.5f;
+    const float last = (eyeStart + 0.5f) * size.x - 0.5f;
+    const float2 p = clamp(uv * size, float2(first, 0.5f), float2(last, size.y - 0.5f));
+    const float n = tex.sample(samp, p - float2(0.0f, 1.0f)).r;
+    const float s = tex.sample(samp, p + float2(0.0f, 1.0f)).r;
+    const float w = tex.sample(samp, float2(max(first, p.x - 1.0f), p.y)).r;
+    const float e = tex.sample(samp, float2(min(last, p.x + 1.0f), p.y)).r;
+    return half(mix(float(luma), casLuma(float(luma), n, s, w, e), CAS_BLEND * fade));
+}
+
+half4 videoFrameBiPlanar(float2 texCoord, float eyeStart, texture2d<half> in_tex_y, texture2d<half> in_tex_uv, bool sharpen) {
     half4 ycbcr;
+    float2 uvFootprint2 = float2(0.0f);
     if (ADAPTIVE_FULL_FRAME && !FFR_ENABLED) {
         // Row lengths of the UV Jacobian. Unlike fwidth, these stay constant
         // under a pure rotation of the output sampling axes.
         const float2 dx = dfdx(texCoord), dy = dfdy(texCoord);
-        const float2 uvFootprint2 = dx * dx + dy * dy;
+        uvFootprint2 = dx * dx + dy * dy;
         const half y = sampleFullFramePlane(in_tex_y, texCoord, eyeStart, uvFootprint2).r;
         const half2 cbcr = sampleFullFramePlane(in_tex_uv, texCoord, eyeStart, uvFootprint2);
         ycbcr = half4(y, cbcr, 1.0h);
@@ -507,8 +545,14 @@ half3 videoFrameSampleYpCbCrBiPlanar(float2 texCoord, float eyeStart, texture2d<
         half4(ENCODING_YUV_TRANSFORM_3)
     );
     
-    half3 rgb_uncorrect = half3((transform * ycbcr).rgb);
-    return NonlinearToLinearRGB_half(rgb_uncorrect);
+    if (ADAPTIVE_FULL_FRAME && !FFR_ENABLED && sharpen) {
+        // Keyed transparency uses the original sample. The extra color
+        // conversion drops out when the pipeline has no key.
+        const half3 keyColor = CHROMAKEY_ENABLED ? NonlinearToLinearRGB_half((transform * ycbcr).rgb) : half3(0.0h);
+        ycbcr.r = sharpenFullFrame(in_tex_y, texCoord, eyeStart, uvFootprint2, ycbcr.r);
+        return videoFrameFragmentShader_common(NonlinearToLinearRGB_half((transform * ycbcr).rgb), keyColor);
+    }
+    return videoFrameFragmentShader_common(NonlinearToLinearRGB_half((transform * ycbcr).rgb));
 }
 
 half3 videoFrameSampleSecretYpCbCrFormats(float2 texCoord, texture2d<half> in_tex_y) {
@@ -527,8 +571,9 @@ half3 videoFrameSampleSecretYpCbCrFormats(float2 texCoord, texture2d<half> in_te
     return in_tex_y.sample(colorSampler, sampleCoord).rgb;
 }
 
-fragment half4 videoFrameFragmentShader_YpCbCrBiPlanar(ColorInOut in [[stage_in]], texture2d<half> in_tex_y, texture2d<half> in_tex_uv) {
-    return videoFrameFragmentShader_common(videoFrameSampleYpCbCrBiPlanar(in.texCoord, in.eyeStart, in_tex_y, in_tex_uv));
+fragment half4 videoFrameFragmentShader_YpCbCrBiPlanar(ColorInOut in [[stage_in]], texture2d<half> in_tex_y, texture2d<half> in_tex_uv,
+                                                      constant uint &sharpen [[buffer(BufferIndexVideoOptions)]]) {
+    return videoFrameBiPlanar(in.texCoord, in.eyeStart, in_tex_y, in_tex_uv, sharpen != 0u);
 }
 
 fragment half4 videoFrameFragmentShader_SecretYpCbCrFormats(ColorInOut in [[stage_in]], texture2d<half> in_tex_y) {
@@ -539,7 +584,7 @@ fragment half4 videoFrameFragmentShader_SecretYpCbCrFormats(ColorInOut in [[stag
 // picture (a game), transparent where it is the key colour (the idle frame, the desktop mirror's background): the room shows all the way out.
 // Without a chroma key the common function returns alpha 1, so the ring is opaque black, as the clear colour already is.
 fragment half4 videoFrameBorderFragmentShader_YpCbCrBiPlanar(ColorInOut in [[stage_in]], texture2d<half> in_tex_y, texture2d<half> in_tex_uv) {
-    return half4(0.0h, 0.0h, 0.0h, videoFrameFragmentShader_common(videoFrameSampleYpCbCrBiPlanar(in.texCoord, in.eyeStart, in_tex_y, in_tex_uv)).a);
+    return half4(0.0h, 0.0h, 0.0h, videoFrameBiPlanar(in.texCoord, in.eyeStart, in_tex_y, in_tex_uv, false).a);
 }
 
 fragment half4 videoFrameBorderFragmentShader_SecretYpCbCrFormats(ColorInOut in [[stage_in]], texture2d<half> in_tex_y) {

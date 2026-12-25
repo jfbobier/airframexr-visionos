@@ -180,19 +180,20 @@ struct Profile: Decodable {
 
 // Integrate over a tangent-space rectangle, weighting each cell by destination
 // sample density. Aligned stationary eyes, no mask, 4:2:0, full-frame QP map.
-func estimate(_ map: Profile.Map, _ box: [Double], _ eye: Pair) -> Pair {
+func estimate(_ map: Profile.Map, _ box: [Double], _ eye: Pair) -> SIMD3<Double> {
     let n = 256
     let span = Pair(box[0]+box[1], box[2]+box[3])
     let source = eye / span
     let x = (0..<n).map { map.density(0, span.x * (Double($0)+0.5) / Double(n) - box[0]) }
     let y = (0..<n).map { map.density(1, box[2] - span.y * (Double($0)+0.5) / Double(n)) }
-    var counts = zero, total = 0.0
+    var counts = SIMD3<Double>.zero, total = 0.0
     for u in x {
         for v in y {
             let dx = Pair(source.x / u, 0), dy = Pair(0, source.y / v)
             let a = 5 + fetches(baseline(dx, dy))
             let b = fetches(strength(dx, dy)) + fetches(strength(dx/2, dy/2))
-            counts += Pair(Double(a),Double(b)) * (u*v)
+            let c = b + (casAmount(dx, dy) > 0 ? 4 : 0)
+            counts += SIMD3(Double(a), Double(b), Double(c)) * (u * v)
             total += u*v
         }
     }
@@ -214,6 +215,40 @@ func error(_ weight: Pair, cycles: Double, amount: Double) -> Double {
     return sqrt(squared / (16 * 512))
 }
 
+// Luma-only AMD FidelityFX CAS adaptation, MIT notice in LICENSE.
+// Square Y' as a low-cost approximation to
+// linear light. Keep the corrected value inside the local cross range.
+let casBlend = 0.25
+
+func cas(_ c: Double, _ n: Double, _ s: Double, _ w: Double, _ e: Double) -> Double {
+    let lo = min(c, n, s, w, e), hi = max(c, n, s, w, e)
+    if lo <= 0 || hi >= 1 || hi == lo { return c }
+    let amplitude = sqrt(min(lo * lo, 1 - hi * hi) / max(hi * hi, 1e-6))
+    let weight = -amplitude / (8 - 3 * 0.5)
+    let linear = (c*c + weight * (n*n + s*s + w*w + e*e)) / (1 + 4 * weight)
+    return min(hi, max(lo, sqrt(max(0, linear))))
+}
+
+func casAmount(_ dx: Pair, _ dy: Pair) -> Double {
+    let p = dx * dx + dy * dy
+    return 1 - smooth(1, 1.125 * 1.125, max(p.x, p.y))
+}
+
+func checkCAS() {
+    for i in 0...1023 {
+        let c = Double(i) / 1023
+        precondition(cas(c, c, c, c, c) == c)
+        precondition(cas(c, 0, 1, c, c) == c)
+        let values = [c, 0.28, 0.36, 0.42, 0.71]
+        let result = cas(c, 0.28, 0.36, 0.42, 0.71)
+        precondition(result >= values.min()! && result <= values.max()!)
+    }
+    precondition(cas(0.5, 0.45, 0.45, 0.45, 0.53) > 0.5)
+    precondition(casAmount(Pair(1, 0), Pair(0, 0.875)) == 1)
+    precondition(casAmount(Pair(1.125, 0), Pair(0, 0.875)) == 0)
+    print("CAS checks passed")
+}
+
 // A patch with the Sharp center scale held constant. Both inputs are luma
 // planes in little-endian 10-bit values in 16-bit words. Ignore outer taps
 // that would need texture clamping. Peak value cancels in the PSNR change.
@@ -233,6 +268,9 @@ func compareLuma(referencePath: String, decodedPath: String) throws {
     let old = baseline(dx, dy), new = strength(dx, dy), amount = limiter(dx, dy)
     precondition(old == zero && new.x == 0)
     var mse = Pair.zero
+    var errorTerms = Pair.zero
+    var totalGradient = SIMD3<Double>.zero
+    var previous = [SIMD3<Double>](repeating: .zero, count: width)
     for j in 4..<(targetHeight - 4) {
         let y = (Double(j) + 0.5) * scale - 0.5
         for i in 2..<(width - 2) {
@@ -241,13 +279,33 @@ func compareLuma(referencePath: String, decodedPath: String) throws {
             func texel(_ x: Int, _ y: Int) -> Double { video[y * width + x] }
             let a = sample(p, old, amount: 0, texel)
             let b = sample(p, new, amount: amount, texel)
+            func side(_ x: Double, _ y: Double) -> Double {
+                bilinear(p + Pair(x, y), texel) / 1023
+            }
+            let sharp = 1023 * cas(b / 1023, side(0,-1), side(0,1), side(-1,0), side(1,0))
+            let delta = sharp - b
+            errorTerms += Pair(2 * (b - targetY) * delta, delta * delta)
+            let line = SIMD3(targetY, b, b + casBlend * delta)
+            if j > 4 {
+                let g = line - previous[i]
+                totalGradient += SIMD3(abs(g.x), abs(g.y), abs(g.z))
+            }
+            previous[i] = line
             let e = Pair(a - targetY, b - targetY)
             mse += e * e
         }
     }
-    mse /= Double((targetHeight - 8) * (width - 4))
+    let count = Double((targetHeight - 8) * (width - 4))
+    mse /= count
+    errorTerms /= count
     print(String(format: "Luma RMS %.4f -> %.4f, PSNR %+.3f dB",
                  sqrt(mse.x), sqrt(mse.y), 10 * log10(mse.x / mse.y)))
+    for mix in [casBlend, 0.50, 1.0] {
+        let result = mse.y + mix * (errorTerms.x + mix * errorTerms.y)
+        print(String(format: " CAS at %.2f vs off %+.4f dB", mix, 10 * log10(mse.y / result)))
+    }
+    let gradient = totalGradient / Double((targetHeight - 9) * (width - 4))
+    print(String(format: " mean vertical difference ref %.4f off %.4f on %.4f", gradient.x, gradient.y, gradient.z))
 }
 
 if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--luma" {
@@ -255,6 +313,7 @@ if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--luma" {
     exit(0)
 }
 checkFilter()
+checkCAS()
 if CommandLine.arguments.count == 1 {
     print("Pass profiles/apple-vision-pro.profile.json for the rate-map estimates.")
     exit(0)
@@ -270,11 +329,12 @@ let performance = [0.97, 0.71, 0.69, 0.63]
 let cases = [(trade, Pair(1920,2368)), (trade, Pair(3424,3200)), (trade, Pair(3136,3488)),
              (quality, Pair(2624,2368)), (quality, Pair(3648,3200)),
              (performance, Pair(2176,1856)), (performance, Pair(3648,3008))]
-print("Modeled Y + UV bilinear fetches per output sample, baseline -> experiment")
+print("Modeled Y + UV bilinear fetches per output sample, baseline -> adaptive -> adaptive with CAS")
 for (box, eye) in cases {
     let pair = estimate(map, box, eye)
-    print(String(format: "%.0fx%.0f  %.3f -> %.3f (%+.1f%%)", eye.x, eye.y, pair.x, pair.y, 100*(pair.y/pair.x-1)))
+    print(String(format: "%.0fx%.0f  %.3f -> %.3f -> %.3f", eye.x, eye.y, pair.x, pair.y, pair.z))
 }
+print("Reconstruction only, CAS off")
 for (name, eye) in [("Balanced", Pair(1920, 2368)), ("Sharp", Pair(3424, 3200))] {
     let sx = eye.x / ((trade[0] + trade[1]) * map.density(0, 0))
     let sy = eye.y / ((trade[2] + trade[3]) * map.density(1, 0))

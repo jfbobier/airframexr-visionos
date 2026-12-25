@@ -2,7 +2,36 @@
 
 **Try Trade-off Sharp first.** With this example's field of view and 3424 × 3200 source pixels per eye, the saved Vision Pro rate map predicts almost one source texel per center sample horizontally and 0.876 vertically. The old filter applies bilinear interpolation on both axes. The experiment keeps that horizontal kernel and sharpens the vertical reconstruction. A CPU replay of compressed frames at approximately this scale improved luma PSNR by a median of **0.56 dB**. The GPU cost and visible effect on Vision Pro are still open.
 
-## What changes
+## Live CAS sharpening
+
+The original 1.4 implementation was in commit `3201948` on a separate branch. The 2.1.0 base lacks that change. The PC still has the **Sharpen in headset** checkbox on the Vision Pro field-of-view card. Its setting is `video.client_sharpen` and the current PC default is on. The independent PC sharpening slider is `display.sharpening`.
+
+With QP-map streaming, leave the PC sharpening slider at zero and alternate the checkbox in the same scene. Allow a second or two for a change. The PC checks for changes once a second. The client starts off, accepts a version 1 AirFrameXR message with a Boolean `sharpen`, and resets after disconnect. It ignores the optional view payload so this experiment preserves the 2.1.0 field-of-view behavior. Rebuild the client core and regenerate its header via the normal build workflow before compiling the app. The new patch in `patches/headset-sharpen.patch` supplies the getter.
+
+The shader adapts the [AMD FidelityFX CAS cross filter](https://github.com/GPUOpen-Effects/FidelityFX-CAS/blob/master/ffx-cas/ffx_cas.h) to luma. The adaptive filter reconstructs the center first. Four adjacent bilinear luma samples supply contrast. The shader approximates linear light by squaring the luma values, uses CAS sharpness 0.5, clamps to the local range and mixes 25% of the corrected result into the original. This is a luma approximation to linear RGB processing. Sharpening fades out between 1 and 1.125 source texels per output sample on the larger axis. Both eyes share the same flag for each draw. Chroma and the passthrough opacity calculation use the unsharpened signal. The checkbox needs no pipeline rebuild or extra render pass.
+
+### What the checkbox added in the still replay
+
+These are changes relative to the adaptive reconstruction **with CAS off**, using the same 18 x265 still tests described below. The blend fraction is separate from the CAS sharpness parameter. The checkbox uses the first row.
+
+| Blend | Improved | Median luma PSNR change | Worst case |
+|---|---|---|---|
+| 25% | 15 of 18 | +0.172 dB | −0.047 dB |
+| 50% | 14 of 18 | +0.214 dB | −0.598 dB |
+| 100% | 8 of 18 | −0.065 dB | −2.751 dB |
+
+The 25% blend improved every game case and three of six UI cases. The three small losses were the Lanczos UI samples. The 50% blend gave slightly more detail on the game images but had a larger loss on fine UI. The same images informed the choice of blend, so these are tuning results. Moving text, grain and dark scenes still need a headset comparison.
+
+| Mean modeled Y + UV reads per sample | Stock 2.1.0 | Adaptive only | Adaptive + CAS |
+|---|---|---|---|
+| Trade-off Balanced | 8.112 | 7.572 | 10.074 |
+| Trade-off Sharp | 6.000 | 5.372 | 6.903 |
+
+The extra reads are concentrated near the center, which rises from 8 to 12 in Sharp and from 10 to 14 in Balanced. There is no GPU timing estimate here. The active area depends on the actual projection and rate map. The example tangents below are modeling inputs.
+
+The patch applied cleanly twice with the existing 2.1.0 core patches. The Rust unit test verified valid, repeated, malformed and unrelated messages. Swift loaded the getter through the generated C header and the Linux client library. Five Swift protocol scenarios passed for stream startup, reconfiguration, restarts and link loss. They use a simulated core and do not exercise Metal. A separate half-precision CPU check of the CAS helpers verified 13,000 eye boundaries and read counts and all 1,024 input luma levels.
+
+## Reconstruction with CAS off
 
 The base is client `feb0d95`. The shader switch `ADAPTIVE_FULL_FRAME` in `ALVRClient/Shaders.metal` defaults to true on this experimental branch. Set it to false and rebuild for the 2.1.0 filter.
 
@@ -61,7 +90,7 @@ python -B tools/qp-sampling/probe.py "$host" "$out/check"
 
 ## Headset comparison
 
-1. Build the two versions with identical Xcode settings. Check a GPU capture for the bi-planar fragment function, disabled FFR, the expected plane dimensions and the footprint around the optical axis.
+1. For CAS alone use a single adaptive build and toggle the headset checkbox live. To compare reconstruction alone, disable CAS and compare both values of `ADAPTIVE_FULL_FRAME` in builds with identical Xcode settings. Check a GPU capture for the bi-planar fragment function, disabled FFR, the expected plane dimensions and the footprint around the optical axis.
 2. Hold the PC QP map, delivered bitrate, resolution, field of view, scene, refresh rate and frame generation fixed. Alternate baseline and candidate after warming up. Repeat with Balanced.
 3. Inspect horizontal text strokes, tilted grids during head roll, peripheral color edges, stereo boundaries and the keyed desktop border. Watch for shimmer, halos and transitions between filter regions.
 4. Compare median and p95 GPU duration for the video draw, whole-frame GPU duration, missed presentations and thermal behavior. Check actual deadline misses before adopting the candidate. Revert the switch if the added work at center costs frame pacing or if color or text quality regresses.

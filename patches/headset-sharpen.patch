@@ -1,0 +1,93 @@
+diff --git a/alvr/client_core/src/c_api.rs b/alvr/client_core/src/c_api.rs
+--- a/alvr/client_core/src/c_api.rs
++++ b/alvr/client_core/src/c_api.rs
+@@ -37,6 +37,12 @@
+ static SERVER_VERSION: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new("".into()));
+ static DECODER_CONFIG_BUFFER: Lazy<Mutex<Vec<u8>>> = Lazy::new(|| Mutex::new("".into()));
+
++// Read once per bi-planar video draw, without locking the client context.
++#[no_mangle]
++pub extern "C" fn alvr_airframexr_sharpen_enabled() -> bool {
++    crate::connection::HEADSET_SHARPEN.load(std::sync::atomic::Ordering::Relaxed)
++}
++
+ // Core interface:
+
+ #[repr(C)]
+diff --git a/alvr/client_core/src/connection.rs b/alvr/client_core/src/connection.rs
+--- a/alvr/client_core/src/connection.rs
++++ b/alvr/client_core/src/connection.rs
+@@ -26,6 +26,7 @@
+ };
+ use std::{
+     collections::VecDeque,
++    sync::atomic::{AtomicBool, Ordering},
+     sync::{mpsc, Arc},
+     thread,
+     time::{Duration, Instant},
+@@ -36,6 +37,40 @@
+ #[cfg(not(target_os = "android"))]
+ use alvr_audio as audio;
+
++// AirFrameXR has one active stream. The render thread only needs the latest
++// bit, independent of any other state. No work is queued for repeat sends.
++pub(super) static HEADSET_SHARPEN: AtomicBool = AtomicBool::new(false);
++
++fn update_headset_sharpen(text: &str) {
++    #[derive(serde::Deserialize)]
++    struct Message {
++        airframexr: u32,
++        sharpen: bool,
++    }
++    if let Ok(Message { airframexr: 1, sharpen }) = serde_json::from_str(text) {
++        HEADSET_SHARPEN.store(sharpen, Ordering::Relaxed);
++    }
++}
++
++#[test]
++fn headset_sharpen_switch() {
++    let enabled = crate::c_api::alvr_airframexr_sharpen_enabled;
++    assert!(!enabled());
++    let on = r#"{"airframexr":1,"view":{"left":[1,1,1,1]},"sharpen":true}"#;
++    update_headset_sharpen(on);
++    update_headset_sharpen(on);
++    assert!(enabled());
++    for other in [
++        "broken", "{}", r#"{"sharpen":false}"#, r#"{"airframexr":2,"sharpen":false}"#,
++        r#"{"airframexr":1,"sharpen":0}"#, r#"{"airframexr":1,"sharpen":"false"}"#,
++    ] {
++        update_headset_sharpen(other);
++        assert!(enabled());
++    }
++    update_headset_sharpen(r#"{"airframexr":1,"sharpen":false}"#);
++    assert!(!enabled());
++}
++
+ const INITIAL_MESSAGE: &str = concat!(
+     "Searching for streamer...\n",
+     "Open ALVR on your PC then click \"Trust\"\n",
+@@ -501,6 +536,7 @@
+         }
+     });
+
++    HEADSET_SHARPEN.store(false, Ordering::Relaxed);
+     let control_receive_thread = thread::spawn({
+         let ctx = Arc::clone(&ctx);
+         let event_queue = Arc::clone(&event_queue);
+@@ -524,6 +560,7 @@
+                         set_hud_message(&event_queue, SERVER_RESTART_MESSAGE);
+                         disconnect_notif.notify_one();
+                     }
++                    Ok(ServerControlPacket::Reserved(text)) => update_headset_sharpen(&text),
+                     Ok(ServerControlPacket::ReservedBuffer(buffer)) => {
+                         // NB: it's normal for deserialization to fail if server has different
+                         // version
+@@ -615,6 +652,8 @@
+     haptics_receive_thread.join().ok();
+     control_send_thread.join().ok();
+     control_receive_thread.join().ok();
++    // The last receive can complete during disconnect. Reset after joining it.
++    HEADSET_SHARPEN.store(false, Ordering::Relaxed);
+     stream_receive_thread.join().ok();
+
+     dbg_connection!("connection_pipeline: End");
