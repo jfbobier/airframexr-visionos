@@ -106,6 +106,7 @@ typedef struct StreamingStarted_Body {
     float encoding_gamma;
     bool enable_foveated_encoding;
     bool enable_hdr;
+    bool visionos_telemetry;
 } StreamingStarted_Body;
 
 typedef struct Haptics_Body {
@@ -247,6 +248,8 @@ typedef struct AlvrDecoderConfig {
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+bool alvr_airframexr_sharpen_enabled(void);
 
 void alvr_initialize_logging(void);
 

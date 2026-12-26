@@ -1,0 +1,67 @@
+Offer visionOS telemetry through the existing capabilities JSON. Carry the
+server's Boolean reply in StreamingStarted to bind it to the right stream.
+Absent or malformed values leave it off. Rebuild the C header with the core.
+
+diff --git a/alvr/packets/src/lib.rs b/alvr/packets/src/lib.rs
+--- a/alvr/packets/src/lib.rs
++++ b/alvr/packets/src/lib.rs
+@@ -51,4 +51,6 @@
+     pub preferred_encoding_gamma: f32,
+     pub prefer_hdr: bool,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub airframexr_visionos_telemetry: Option<bool>,
+ }
+
+@@ -113,4 +115,5 @@
+             .unwrap_or(1.0) as f32,
+         prefer_hdr: caps_json["prefer_hdr"].as_bool().unwrap_or(false),
++        airframexr_visionos_telemetry: caps_json["airframexr_visionos_telemetry"].as_bool(),
+     })
+ }
+@@ -143,4 +146,6 @@
+     pub enable_hdr: bool,
+     pub wired: bool,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub airframexr_visionos_telemetry: Option<bool>,
+ }
+
+@@ -204,4 +209,5 @@
+             enable_hdr,
+             wired,
++            airframexr_visionos_telemetry: negotiated_json["airframexr_visionos_telemetry"].as_bool(),
+         },
+     })
+diff --git a/alvr/client_core/src/connection.rs b/alvr/client_core/src/connection.rs
+--- a/alvr/client_core/src/connection.rs
++++ b/alvr/client_core/src/connection.rs
+@@ -249,4 +249,5 @@
+                     preferred_encoding_gamma: capabilities.preferred_encoding_gamma,
+                     prefer_hdr: capabilities.prefer_hdr,
++                    airframexr_visionos_telemetry: Some(true),
+                 })
+                 .to_con()?,
+diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
+--- a/alvr/server_core/src/connection.rs
++++ b/alvr/server_core/src/connection.rs
+@@ -784,4 +784,5 @@
+             enable_hdr,
+             wired,
++            airframexr_visionos_telemetry: None,
+         },
+     )
+diff --git a/alvr/client_core/src/c_api.rs b/alvr/client_core/src/c_api.rs
+--- a/alvr/client_core/src/c_api.rs
++++ b/alvr/client_core/src/c_api.rs
+@@ -79,4 +79,5 @@
+         enable_foveated_encoding: bool,
+         enable_hdr: bool,
++        visionos_telemetry: bool,
+     },
+     StreamingStopped,
+@@ -363,4 +364,6 @@
+                             .enable_foveated_encoding,
+                         enable_hdr: stream_config.negotiated_config.enable_hdr,
++                        visionos_telemetry: stream_config.negotiated_config
++                            .airframexr_visionos_telemetry.unwrap_or(false),
+                     }
+                 }

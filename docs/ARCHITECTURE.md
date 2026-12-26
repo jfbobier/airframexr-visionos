@@ -50,7 +50,7 @@ To trace a change, start with [stream ownership](#who-owns-the-stream),
 4. [MetalClientSystem](../ALVRClient/MetalClientSystem.swift) starts a render thread, waits for
    the layer to run and calls `Renderer.renderFrame()` in an autorelease pool. With foveation on
    visionOS 26 or later, it requests the configured [maximum render quality](https://developer.apple.com/documentation/compositorservices/defining-layer-renderer-quality)
-   of 1.0. The drawable size in the log shows what the system supplied.
+   of 1.0 at startup. The render loop can adjust this request as GPU load changes.
 
 The layer can pause while the connection remains active. The render thread waits for the layer
 to resume. Normal invalidation resets the playspace and pauses the core. A long connection loss
@@ -117,14 +117,26 @@ timestamp. [Picture policy](PICTURE_POLICY.md) describes the optional eviction e
 [Renderer.renderFrame](../ALVRClient/Renderer.swift) asks the layer for a frame and its
 [predicted timing](https://developer.apple.com/documentation/compositorservices/layerrenderer/frame/timing),
 finishes the update phase, waits for `optimalInputTime` and starts submission.
+[FramePacing.swift](../ALVRClient/FramePacing.swift) bounds the wait by the predicted rendering
+deadline minus a reserve for CPU encoding, GPU queueing and rendering. The reserve starts at
+2 ms. Each successful video completion measures the time from picture selection to GPU finish,
+adds 0.4 ms and limits the result to 1–8 ms. The estimate moves 25% toward a larger sample and
+2.5% toward a smaller one. The wait never exceeds 8 ms. Even at zero budget the queue gets one
+immediate check. With no active stream the renderer skips polling.
+
 `pollFrameForDisplay` makes the following decisions in order for the captured stream.
 
 | Condition | Result in `va_ticks` | What the renderer gets |
 | --- | --- | --- |
 | The previous timestamp has no submission yet and fewer than two pictures are queued | `resubmit` | The previous picture, leaving the queue intact |
+| The queue has been full for 30 consecutive ticks, both kinds are known and the newer picture is real | `fresh` | The newer picture, dropping one old picture, at most once a second |
 | A picture is available | `fresh` | The oldest queued picture |
-| The queue stays empty for the 8 ms poll budget and a previous picture exists | `reprojected` | The previous picture, drawn with the updated pose |
-| No picture is available after the wait, or the stream has changed | `none` | No video for this tick |
+| The queue stays empty for the available poll budget and a previous picture exists | `reprojected` | The previous picture, drawn with the updated pose |
+| No picture is available after the wait | `none` | No video for this tick |
+
+A stream change cancels the pick. The next stream starts a new window. The catch-up rule gives
+the PC phase lock time to settle and never discards a real picture in favour of a generated one.
+A late game can leave the headset with nothing new to decode because the 2.1.1 PC skips resends.
 
 ### Track, draw and submit
 
@@ -135,9 +147,10 @@ finishes the update phase, waits for `optimalInputTime` and starts submission.
    at presentation time and associates it with the drawable. During startup it waits for usable
    eye geometry, tracking warm-up, a decoder format and matching pipelines before showing video.
    The room wireframe can fade in while waiting or after prolonged reprojection.
-3. `prepareVideo` maps the pixel buffer through the Core Video Metal texture cache once for the
-   frame. The renderer also reads the live sharpening flag and evaluates proximity and haptics
-   once. Multiple drawables and both eyes share these results.
+3. `prepareVideo` caches the bindings of one pixel buffer. A repeat with the same buffer,
+   stream and format reuses the planes. The renderer still selects the current pipeline, reads
+   the live sharpening flag and evaluates proximity and haptics once per frame. A failed import
+   presents the room, logs once per failure streak and retries on a subsequent picture.
 4. The renderer encodes each drawable and its presentation, commits the command buffer and ends
    submission. The completion handler retains the `CVMetalTexture` wrappers until the GPU finishes.
    `markSubmitted` suppresses duplicate reports for a reused timestamp. `alvr_report_submit` gets
@@ -181,6 +194,25 @@ draw both run inside the open encoder with colour writes disabled. On an ordinar
 with no visible overlays, neither draw runs. This avoids a second render pass and a redundant quad draw. The compositor
 still receives stored depth. Measure GPU time on hardware to assess the gain.
 
+### Adaptive render quality
+
+With display foveation on visionOS 26 or later, the renderer starts each stream at quality 1.0.
+[FramePacing](../ALVRClient/FramePacing.swift) measures the period between successive presentation
+timestamps. It accepts intervals from 6 to 16 ms and evaluates groups of 120 valid intervals.
+A finish counts toward lowering quality only if it is past the rendering deadline and GPU work
+took at least half the period.
+
+| Observations | Next quality request |
+| --- | --- |
+| At least six qualifying misses in a group | Lower by 0.05, down to 0.85 |
+| Four consecutive groups with zero qualifying misses | Raise by 0.05, up to 1.0 |
+| One to five qualifying misses in a group | Hold quality and restart the recovery count |
+
+The Metal completion handler updates the estimate. The render thread applies a changed request
+before asking for the next frame. The feedback loop runs with telemetry off. Its 120-interval
+groups and the ten-second reporting windows have different boundaries. The thresholds are
+initial tuning values that still need device validation.
+
 ### Projection, encoding and display foveation
 
 * **Projection.** [Drawable.swift](../ALVRClient/Extensions/Drawable.swift) extracts tangents in
@@ -193,7 +225,9 @@ still receives stored depth. Measure GPU time on hardware to assess the gain.
   parameters so the shader can map each eye's coordinates into the compressed layout.
 * **Sampling.** The bi-planar path reconstructs luma and chroma and can apply a light
   contrast-adaptive sharpening filter to luma. The streamer can toggle it live. The opacity mask
-  always uses the unsharpened signal. The packed fallback uses bilinear sampling.
+  always uses the unsharpened signal. For unkeyed 4:2:0 the outer chroma taps fade out earlier
+  in the periphery. Keyed streams retain the original filter. The packed fallback uses bilinear
+  sampling. See the [filter model](../tools/qp-sampling/README.md).
 * **Display.** The compositor's rasterization rate map controls how densely Metal draws into
   the destination. It is independent of the host's choice of video encoding.
 
@@ -243,16 +277,74 @@ leave gaps.
   requests 100 Hz from visionOS. Stream thresholds still use 90 Hz. The display request is a
   preference and the actual period can differ.
 * **The picture stutters.** Start with the ten-second `va_ticks` window. Compare `fresh`,
-  `resubmit`, `reprojected` and `none` with queue `drops`. Check `gpu_samples` before interpreting
-  `gpu_mean_ms` and `gpu_max_ms`. `gpu_past_deadline` counts GPU finishes after the rendering
-  deadline and `late` counts finishes after presentation time. A frame may count in both.
-  Neither count establishes how many frames the wearer saw drop. With valid samples the streamer log also
-  prints `headset render` in the third window and during overruns.
+  `resubmit`, `reprojected` and `none` with queue `drops`. For a timing breakdown, enable
+  headset telemetry and reconnect.
+
+### Headset telemetry
+
+The client always sends a basic ten-second `va_ticks` summary. The PC uses it to count repeated
+display periods. Optional telemetry adds aggregate timing and queue data to the same message.
+It does not add a per-frame log or send images, poses or controller values in the report.
+
+#### Capture a report
+
+1. Use a compatible [AirFrameXR streamer](https://github.com/jfbobier/AirFrameXR/tree/2.1.1).
+   Enable **Debug** on the PC, or launch the streamer with `AIRFRAMEXR_HEADSET_TELEMETRY=1`
+   in its environment to request headset detail independently of PC debug logging.
+2. Connect the headset. If you changed **Debug** during a session, reconnect. If you changed the
+   environment, restart the streamer with that environment first.
+3. Start a game and let it run through a complete ten-second window. Open the current game's
+   `logs/games/<exe>/<yyyymmdd-hhmmss>.log` and search for `headset ticks (visionos)`.
+   The [streamer log writer](https://github.com/jfbobier/AirFrameXR/blob/2.1.1/tools/host/src/logs.rs)
+   writes this line only during a game run.
+
+| Streamer Debug | Environment flag at launch | Result on the next compatible connection |
+| --- | --- | --- |
+| On | Any value, including `0` | Detailed |
+| Off | `1` | Detailed |
+| Off | Unset or any other value | Basic |
+
+The client offers `airframexr_visionos_telemetry` as a JSON Boolean in its capabilities.
+The [streamer](https://github.com/jfbobier/AirFrameXR/blob/2.1.1/alvr/packets/src/visionos.rs)
+replies with `true` only when both sides support the feature and the PC requests it. The
+[client core patch](../patches/visionos-telemetry.patch) copies this decision into the
+`StreamingStarted` event. Missing or malformed values leave extra reporting off. An older peer
+can continue streaming without the extension. The video packet header stays unchanged.
+
+#### Read a report
+
+The [PC log formatter](https://github.com/jfbobier/AirFrameXR/blob/2.1.1/tools/host/src/client_stats.rs)
+converts microseconds to milliseconds and appends the details to the basic line. An illustrative
+suffix using the formatter's test values looks like this.
+
+```text
+wait avg 0.50 ms, GPU p95 1.3 ms, past deadline 3/990, past presentation 1, full 32, catch-up 1, reuse 20, quality 95%
+```
+
+| Log field | Wire field in `perf` | Interpretation |
+| --- | --- | --- |
+| `wait avg` | `wait_us` | Average time in frame selection, including waiting for a picture |
+| `GPU p95` | `gpu95_us` | 95th percentile of GPU duration, rounded up to 0.1 ms and capped at 20 ms |
+| `past deadline` | `miss` / `samples` | GPU finishes after the rendering deadline divided by the number of valid samples |
+| `past presentation` | `late` | GPU finishes after presentation time. These may also count toward `miss`. |
+| `full` / `catch-up` | `full` / `catchup` | Picks that found both slots occupied and deliberate drops to drain the queue |
+| `reuse` | `reuse` | Times the renderer reused the previous picture's Metal texture bindings |
+| `quality` | `q` | Requested quality at the end of the window, in percent. Zero means unavailable and the PC omits the label. |
+
+In the example, three of 990 GPU samples missed the rendering deadline. One also finished past
+presentation. The counts overlap. They cannot establish how many frames the wearer saw drop.
+The single catch-up drop is already part of the basic queue drop count.
+
+For a stutter report, compare multiple windows from the same scene at a fixed stream resolution,
+refresh rate and sharpening setting. Check the sample count before interpreting p95. If waits
+rise while GPU time stays low, check picture arrival and decoding. If GPU time and deadline
+misses rise together, check whether the requested quality changes. If the line stops after
+the queue drop count, check the connection settings and both builds.
 
 ## Building and checking changes
 
 The repository pins the Rust source as an [ALVR submodule](../.gitmodules). [apply_core_patches.sh](../scripts/apply_core_patches.sh)
-applies the [local patches](../patches/) for statistics, live sharpening and picture metadata.
+applies the [local patches](../patches/) for statistics, live sharpening, picture metadata and optional headset telemetry.
 [build_and_repack.sh](../build_and_repack.sh) builds the core and packages the framework used
 by Xcode. Use a disposable build checkout for that script. It removes the submodule's build
 directories and `ALVR/alvr/server`. Rebuild the generated C header and framework together
@@ -267,6 +359,7 @@ tools/protocol-harness/build.sh
 tools/protocol-harness/run.sh
 tools/protocol-harness/build/protocol_harness settings
 tools/protocol-harness/build/protocol_harness policy
+tools/protocol-harness/build/protocol_harness pacing
 tools/protocol-harness/chaperone_check.sh
 tools/protocol-harness/fov_check.sh
 bash tools/qp-sampling/check-warp.sh

@@ -84,7 +84,9 @@ final class DisplaySim: @unchecked Sendable {
         // the pick is EventHandler.pollFrameForDisplay (client code, compiled in)
         objc_sync_enter(eh.frameQueueLock); let depthAtPick = eh.frameQueue.count; objc_sync_exit(eh.frameQueueLock)
         let pickStart = CACurrentMediaTime()
-        let pick = eh.pollFrameForDisplay(timeout: 0.008, stream: stream)
+        let predictedDeadline = vsyncTime
+        let pick = eh.pollFrameForDisplay(timeout: FramePacing.maximumWait, stream: stream, deadline: predictedDeadline)
+        let pickedAt = CACurrentMediaTime()
         HarnessStats.shared.count("pick_wait_ms_total", by: Int((CACurrentMediaTime() - pickStart) * 1e3))
         switch pick {
         case .resubmit(let f):
@@ -104,7 +106,7 @@ final class DisplaySim: @unchecked Sendable {
         case .none:
             HarnessStats.shared.count("pick_none")
         }
-        eh.reportTicksIfDue(streaming: streamingActiveForFrame)
+        eh.reportTicksIfDue(stream: stream)
         if queuedFrame == nil && streamingActiveForFrame { streamingActiveForFrame = false }
         let renderingStreaming = streamingActiveForFrame && queuedFrame != nil
 
@@ -151,7 +153,7 @@ final class DisplaySim: @unchecked Sendable {
         let submitted = queuedFrame
         DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + gpuMs / 1000) {
             if timedRender && eh.currentStream === stream {
-                eh.recordRender(start: gpuStart, end: gpuEnd, deadline: vsyncTime, presentation: vsyncTime)
+                stream?.pacing.record(picked: pickedAt, start: gpuStart, end: gpuEnd, deadline: vsyncTime, presentation: vsyncTime)
             }
             if eh.alvrInitialized, let submitted, eh.markSubmitted(submitted.timestamp, stream: stream) {
                 let currentTimeNs = UInt64(CACurrentMediaTime() * Double(NSEC_PER_SEC))

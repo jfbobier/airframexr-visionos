@@ -99,6 +99,17 @@ class Renderer {
         let sharpen: UInt32?
         let planes: [(CVMetalTexture, MTLTexture)]
     }
+    // Retain one decoded picture. The pixel buffer itself prevents pool reuse
+    // while the texture views are cached. Completions retain their own copies.
+    private struct BoundPicture {
+        let buffer: CVImageBuffer
+        let stream: StreamSettings
+        let format: CMFormatDescription
+        let planes: [(CVMetalTexture, MTLTexture)]
+        let packed: Bool
+    }
+    private var boundPicture: BoundPicture?
+    private var bindingFailed = false
     private var lastVideoFormat: OSType?
     private var readyPipelines: VideoPipelines?
     var unitVectorXYZBuffer:MTLBuffer!
@@ -524,9 +535,22 @@ class Renderer {
         EventHandler.shared.streamLog("drawable eye 0: screen \(map.screenSize.width) x \(map.screenSize.height), physical \(p.width) x \(p.height)")
     }
 
-    // Render the frame, only used in MetalClientSystem renderer.
+    // Render-thread only. Reset the request to the configured ceiling on stop
+    // and reconnect, even when the previous stream was under GPU pressure.
+    private var appliedQuality: Float?
+    private func updateQuality(_ stream: StreamSettings?) {
+#if XCODE_BETA_26
+        if #available(visionOS 26.0, *), let layerRenderer,
+           layerRenderer.configuration.isFoveationEnabled {
+            let quality = stream?.pacing.requestedQuality ?? 1
+            guard appliedQuality != quality else { return }
+            layerRenderer.renderQuality = quality == 1 ? layerRenderer.configuration.maxRenderQuality : .init(quality)
+            appliedQuality = quality
+        }
+#endif
+    }
+
     func renderFrame() {
-        /// Per frame updates hare
         EventHandler.shared.framesRendered += 1
         EventHandler.shared.totalFramesRendered += 1
         let stream = EventHandler.shared.currentStream
@@ -536,6 +560,8 @@ class Renderer {
         
         var queuedFrame:QueuedFrame? = nil
         
+        updateQuality(stream)
+        if stream == nil { boundPicture = nil }
         guard let frame = layerRenderer!.queryNextFrame() else { return }
         guard let timing = frame.predictTiming() else { return }
 
@@ -547,9 +573,8 @@ class Renderer {
         roundTripRenderTime = CACurrentMediaTime() - lastRoundTripRenderTimestamp
         lastRoundTripRenderTimestamp = CACurrentMediaTime()
 
-        // Locked pick (EventHandler.pollFrameForDisplay): the stream stop clears the last frame from the events thread. The wait for a late
-        // frame is 8 ms (stock 5): measured on the headset 2026-11-10, +1.1 points of new frames and fewer reprojected ticks.
-        switch EventHandler.shared.pollFrameForDisplay(timeout: 0.008, stream: stream) {
+        let predictedDeadline = LayerRenderer.Clock.Instant.epoch.duration(to: timing.renderingDeadline).timeInterval
+        switch EventHandler.shared.pollFrameForDisplay(timeout: FramePacing.maximumWait, stream: stream, deadline: predictedDeadline) {
         case .resubmit(let f):
             queuedFrame = f
             EventHandler.shared.framesRendered -= 1
@@ -563,7 +588,8 @@ class Renderer {
         case .none:
             break
         }
-        EventHandler.shared.reportTicksIfDue(streaming: streamingActiveForFrame)
+        let pickedAt = CACurrentMediaTime()
+        EventHandler.shared.reportTicksIfDue(stream: stream, quality: appliedQuality)
         
         if queuedFrame == nil && streamingActiveForFrame {
             streamingActiveForFrame = false
@@ -620,12 +646,13 @@ class Renderer {
         var drawables: [LayerRenderer.Drawable] = [_drawable]
 #endif
         
-        let nalViewsPtr = UnsafeMutablePointer<AlvrViewParams>.allocate(capacity: 2)
-        defer { nalViewsPtr.deallocate() }
-        
-        if queuedFrame != nil && !queuedFrame!.viewParamsValid /*&& EventHandler.shared.lastSubmittedTimestamp != queuedFrame!.timestamp*/ {
-            alvr_report_compositor_start(queuedFrame!.timestamp, nalViewsPtr)
-            queuedFrame = QueuedFrame(pictureKind: queuedFrame!.pictureKind, imageBuffer: queuedFrame!.imageBuffer, timestamp: queuedFrame!.timestamp, viewParamsValid: true, viewParams: [nalViewsPtr[0], nalViewsPtr[1]])
+        if let picture = queuedFrame, !picture.viewParamsValid {
+            withUnsafeTemporaryAllocation(of: AlvrViewParams.self, capacity: 2) { views in
+                alvr_report_compositor_start(picture.timestamp, views.baseAddress!)
+                queuedFrame = QueuedFrame(pictureKind: picture.pictureKind, imageBuffer: picture.imageBuffer,
+                                          timestamp: picture.timestamp, viewParamsValid: true,
+                                          viewParams: [views[0], views[1]])
+            }
         }
 
         let displayFormat = EventHandler.shared.videoFormatForDisplay(for: stream)
@@ -772,9 +799,12 @@ class Renderer {
         }
         
         let videoFrame: VideoDraw?
-        if renderingStreaming, frameIsSuitableForDisplaying, let queuedFrame, let pipelines {
-            videoFrame = prepareVideo(queuedFrame, pipelines: pipelines)
+        if renderingStreaming, frameIsSuitableForDisplaying, let picture = queuedFrame, let pipelines {
+            videoFrame = prepareVideo(picture, pipelines: pipelines)
+            // A failed import still presents the room, but never acknowledges a missing picture.
+            if videoFrame == nil { queuedFrame = nil }
         } else {
+            boundPicture = nil
             videoFrame = nil
         }
         let deadline = LayerRenderer.Clock.Instant.epoch.duration(to: mainDrawable.frameTiming.renderingDeadline).timeInterval
@@ -782,8 +812,8 @@ class Renderer {
             // Core Video requires the CVMetalTexture wrappers to live through GPU completion.
             withExtendedLifetime(videoFrame) {}
             if videoFrame != nil && buffer.status == .completed && EventHandler.shared.currentStream === stream {
-                EventHandler.shared.recordRender(start: buffer.gpuStartTime, end: buffer.gpuEndTime,
-                                                 deadline: deadline, presentation: vsyncTime)
+                stream?.pacing.record(picked: pickedAt, start: buffer.gpuStartTime, end: buffer.gpuEndTime,
+                                      deadline: deadline, presentation: vsyncTime)
             }
             if EventHandler.shared.alvrInitialized, let submitted = queuedFrame, EventHandler.shared.markSubmitted(submitted.timestamp, stream: stream) {
                 let currentTimeNs = UInt64(CACurrentMediaTime() * Double(NSEC_PER_SEC))
@@ -833,8 +863,8 @@ class Renderer {
             drawable.deviceAnchor = deviceAnchor
             
             let viewTransforms = drawable.views.map { $0.transform }
-            let sentViewTangents = drawable.views.enumerated().map { (idx, v) in EventHandler.shared.sentViewTangents[idx] }
-            let realViewTangents = drawable.views.enumerated().map { (idx, v) in EventHandler.shared.realViewTangents[idx] }
+            let sentViewTangents = EventHandler.shared.sentViewTangents
+            let realViewTangents = EventHandler.shared.realViewTangents
             let nearZ =  Double(drawable.depthRange.y)
             let farZ = Double(drawable.depthRange.x)
             let framePose = videoFrame == nil ? simdDeviceAnchor : (framePreviouslyPredictedPose ?? matrix_identity_float4x4)
@@ -1068,8 +1098,25 @@ class Renderer {
     }
 
     // Build the texture views and sample the live sharpening flag once for all drawables and both eyes.
-    private func prepareVideo(_ queuedFrame: QueuedFrame, pipelines: VideoPipelines) -> VideoDraw {
-        let pixelBuffer = queuedFrame.imageBuffer
+    private func prepareVideo(_ queuedFrame: QueuedFrame, pipelines: VideoPipelines) -> VideoDraw? {
+        let inputs = pipelines.inputs
+        if boundPicture?.buffer !== queuedFrame.imageBuffer || boundPicture?.stream !== inputs.stream ||
+           boundPicture?.format !== inputs.format {
+            boundPicture = bindPicture(queuedFrame.imageBuffer, inputs: inputs)
+        } else if inputs.stream.start.visionos_telemetry {
+            inputs.stream.pacing.reusedTexture()
+        }
+        guard let picture = boundPicture else { return nil }
+        bindingFailed = false
+        let packed = picture.packed
+        let border = packed ? pipelines.packedBorder : pipelines.biPlanarBorder
+        return VideoDraw(frame: packed ? pipelines.packed : pipelines.biPlanar,
+                         border: inputs.key.enabled ? border : nil,
+                         sharpen: packed ? nil : (alvr_airframexr_sharpen_enabled() ? 1 : 0),
+                         planes: picture.planes)
+    }
+
+    private func bindPicture(_ pixelBuffer: CVImageBuffer, inputs: PipelineInputs) -> BoundPicture? {
         let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
         let packed = VideoHandler.isFormatSecret(format)
         if lastVideoFormat != format {
@@ -1080,23 +1127,31 @@ class Renderer {
         let textureTypes = VideoHandler.getTextureTypesForFormat(format)
         var planes: [(CVMetalTexture, MTLTexture)] = []
         planes.reserveCapacity(textureTypes.count)
-        for (i, textureType) in textureTypes.enumerated() {
-            guard textureType != .invalid else { break }
+        let count = packed ? 1 : 2
+        let nonPlanar = packed && CVPixelBufferGetPlaneCount(pixelBuffer) == 0
+        guard textureTypes.count >= count, !textureTypes.prefix(count).contains(.invalid),
+              nonPlanar || CVPixelBufferGetPlaneCount(pixelBuffer) >= count else {
+            return bindingFailure("Unsupported video planes for format \(format)")
+        }
+        for (i, textureType) in textureTypes.prefix(count).enumerated() {
             var textureOut: CVMetalTexture?
-            let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, i)
-            let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, i)
+            let width = nonPlanar ? CVPixelBufferGetWidth(pixelBuffer) : CVPixelBufferGetWidthOfPlane(pixelBuffer, i)
+            let height = nonPlanar ? CVPixelBufferGetHeight(pixelBuffer) : CVPixelBufferGetHeightOfPlane(pixelBuffer, i)
             let err = CVMetalTextureCacheCreateTextureFromImage(nil, metalTextureCache, pixelBuffer, nil,
                                                                 textureType, width, height, i, &textureOut)
             guard err == 0, let textureOut, let metalTexture = CVMetalTextureGetTexture(textureOut) else {
-                fatalError("Cannot bind video plane \(i), CVReturn \(err)")
+                return bindingFailure("Cannot bind video plane \(i), CVReturn \(err)")
             }
             planes.append((textureOut, metalTexture))
         }
-        let border = packed ? pipelines.packedBorder : pipelines.biPlanarBorder
-        return VideoDraw(frame: packed ? pipelines.packed : pipelines.biPlanar,
-                         border: pipelines.inputs.key.enabled ? border : nil,
-                         sharpen: packed ? nil : (alvr_airframexr_sharpen_enabled() ? 1 : 0),
-                         planes: planes)
+        return BoundPicture(buffer: pixelBuffer, stream: inputs.stream, format: inputs.format,
+                            planes: planes, packed: packed)
+    }
+
+    private func bindingFailure(_ message: String) -> BoundPicture? {
+        if !bindingFailed { EventHandler.shared.streamLog(message) }
+        bindingFailed = true
+        return nil
     }
 
     private func drawVideo(_ video: VideoDraw, on renderEncoder: MTLRenderCommandEncoder) {

@@ -27,6 +27,7 @@
 		E71352CE2DF784C60079F12B /* GCController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E71352CD2DF784BF0079F12B /* GCController.swift */; };
 		E71DEF972C18D478008A2074 /* Drawable.swift in Sources */ = {isa = PBXBuildFile; fileRef = E71DEF932C18D325008A2074 /* Drawable.swift */; };
 		B2F075CA1E0000000000F075 /* FovScale.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1F075CA1E0000000000F075 /* FovScale.swift */; };
+		B2F076CA1E0000000000F076 /* FramePacing.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1F076CA1E0000000000F076 /* FramePacing.swift */; };
 		E71DEF982C18D478008A2074 /* SwiftUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = E71DEF942C18D325008A2074 /* SwiftUI.swift */; };
 		E71DEF9A2C18D4B4008A2074 /* ALVRTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = E71DEF992C18D4B4008A2074 /* ALVRTypes.swift */; };
 		E71DEF9C2C18D4DA008A2074 /* simd.swift in Sources */ = {isa = PBXBuildFile; fileRef = E71DEF9B2C18D4DA008A2074 /* simd.swift */; };
@@ -91,6 +92,7 @@
 		E71352CD2DF784BF0079F12B /* GCController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GCController.swift; sourceTree = "<group>"; };
 		E71DEF932C18D325008A2074 /* Drawable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Drawable.swift; sourceTree = "<group>"; };
 		A1F075CA1E0000000000F075 /* FovScale.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FovScale.swift; sourceTree = "<group>"; };
+		A1F076CA1E0000000000F076 /* FramePacing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FramePacing.swift; sourceTree = "<group>"; };
 		E71DEF942C18D325008A2074 /* SwiftUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftUI.swift; sourceTree = "<group>"; };
 		E71DEF992C18D4B4008A2074 /* ALVRTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ALVRTypes.swift; sourceTree = "<group>"; };
 		E71DEF9B2C18D4DA008A2074 /* simd.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = simd.swift; sourceTree = "<group>"; };
@@ -183,6 +185,7 @@
 				D68FA8082B742F6F0052B7FF /* FFR.swift */,
 				E702FBDB2B899B8300EE75D0 /* GlobalSettings.swift */,
 				A1F075CA1E0000000000F075 /* FovScale.swift */,
+				A1F076CA1E0000000000F076 /* FramePacing.swift */,
 				E72683DA2BE73DD10065B78B /* MetalClientSystem.swift */,
 				C5E590352B6379ED00328ED6 /* Renderer.swift */,
 				9ED257162B8062A1008DC22F /* Settings.swift */,
@@ -323,6 +326,7 @@
 			files = (
 				E71DEF972C18D478008A2074 /* Drawable.swift in Sources */,
 				B2F075CA1E0000000000F075 /* FovScale.swift in Sources */,
+				B2F076CA1E0000000000F076 /* FramePacing.swift in Sources */,
 				E71DEF982C18D478008A2074 /* SwiftUI.swift in Sources */,
 				8E458AB52B7E2C010019FC73 /* WorldTracker.swift in Sources */,
 				C5E590382B6379ED00328ED6 /* Shaders.metal in Sources */,

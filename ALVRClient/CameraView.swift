@@ -479,6 +479,7 @@ final class CameraModel: NSObject, ObservableObject {
 
             // Compute blendshapes from the first face if available (heuristic approximations)
             var newBlendShapes: [String: Float] = [:]
+            var faceValid = false
             if let first = results.first, let lm = first.landmarks {
                 func clamp01(_ v: CGFloat) -> CGFloat { max(0, min(1, v)) }
                 func clamp01(_ v: Float) -> Float { max(0, min(1, v)) }
@@ -972,23 +973,22 @@ final class CameraModel: NSObject, ObservableObject {
                         self.sampledInitialFace = true
                     }
                 }
-                WorldTracker.shared.fbFaceTrackingValid = true
-            }
-            else {
-                WorldTracker.shared.fbFaceTrackingValid = false
+                faceValid = true
             }
 
             self.blendShapes = newBlendShapes
             
-            for shape in self.blendShapes {
+            var expressions = [Float](repeating: 0, count: 70)
+            for shape in newBlendShapes {
                 let idx = XrFaceExpression2FB.fromString[shape.key, default: XrFaceExpression2FB.count].rawValue
                 if idx < XrFaceExpression2FB.count.rawValue {
-                    WorldTracker.shared.fbFaceTracking[idx] = shape.value
+                    expressions[idx] = shape.value
                 }
                 else {
                     print("Failed to map:", shape.key)
                 }
             }
+            WorldTracker.shared.publishFaceExpressions(faceValid ? expressions : nil)
         }
     }
     

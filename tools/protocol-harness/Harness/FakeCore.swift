@@ -170,7 +170,7 @@ final class FakeCore: @unchecked Sendable {
         lock.unlock()
         var s = AlvrEvent()
         s.STREAMING_STARTED = StreamingStarted_Body(tag: AlvrEvent_Tag(ALVR_EVENT_STREAMING_STARTED.rawValue), view_width: width, view_height: height,
-                                                    refresh_rate_hint: refreshRateHint, encoding_gamma: 1.5, enable_foveated_encoding: true, enable_hdr: false)
+                                                    refresh_rate_hint: refreshRateHint, encoding_gamma: 1.5, enable_foveated_encoding: true, enable_hdr: false, visionos_telemetry: false)
         push(s)
         sendDecoderConfig()
         HarnessLog.shared.event("host_streaming_started", ["config": "\(configId)"])
@@ -283,7 +283,7 @@ final class FakeCore: @unchecked Sendable {
                 let submitted: Bool = bytes.withUnsafeBufferPointer { p in
                     guard let cb = callback else { return false }
                     let started = CACurrentMediaTime()
-                    let r = cb(AlvrVideoFrameData(callback_context: nil, timestamp_ns: f.timestamp, buffer_ptr: p.baseAddress, buffer_size: UInt64(p.count), picture_kind: 0))
+                    let r = cb(AlvrVideoFrameData(callback_context: nil, timestamp_ns: f.timestamp, buffer_ptr: p.baseAddress, buffer_size: UInt64(p.count), picture_kind: PictureKind.real.rawValue))
                     let ms = (CACurrentMediaTime() - started) * 1000
                     if ms > 30 { HarnessLog.shared.event("callback_slow", ["ms": String(format: "%.1f", ms), "frame": "\(f.index)"]) }
                     return r
@@ -371,7 +371,15 @@ private func writeCString(_ s: String, _ buf: UnsafeMutablePointer<CChar>?) -> U
     return h
 }
 @_cdecl("alvr_log") func h_alvr_log(_ level: UInt8, _ message: UnsafePointer<CChar>?) {
-    HarnessLog.shared.event("alvr_log", ["level": "\(level)", "msg": message.map { String(cString: $0) } ?? ""])
+    let text = message.map { String(cString: $0) } ?? ""
+    if text.hasPrefix("va_ticks ") {
+        let data = Data(text.dropFirst("va_ticks ".count).utf8)
+        let json = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+        let sum = ["fresh", "resubmit", "reprojected", "none"].reduce(0) { $0 + (json[$1] as! Int) }
+        precondition(sum > 0 && sum == (json["ticks"] as! Int))
+        HarnessStats.shared.count(json["perf"] == nil ? "basic_ticks" : "debug_ticks")
+    }
+    HarnessLog.shared.event("alvr_log", ["level": "\(level)", "msg": text])
 }
 
 @_cdecl("alvr_get_decoder_config") func h_alvr_get_decoder_config(_ out: UnsafeMutablePointer<CChar>?) -> UInt64 {

@@ -118,11 +118,13 @@ final class StreamSettings {
     let start: StreamingStarted_Body
     let decoded: SettingsCodables.Settings?
     let refreshRate: Float
+    let pacing: FramePacing
 
     // Only the event thread calls this, before polling again. In client_core alvr_poll_event
     // replaces the JSON. The size query and the unbounded C copy must see the same string.
     init(_ start: StreamingStarted_Body) {
         self.start = start
+        self.pacing = FramePacing(telemetry: start.visionos_telemetry)
         self.decoded = Self.readSettings()
         self.refreshRate = EventHandler.effectiveRefreshRate(setting: VideoHandler.streamFPS,
                                                            negotiated: start.refresh_rate_hint,

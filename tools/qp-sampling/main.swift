@@ -11,10 +11,11 @@ func smooth(_ low: Double, _ high: Double, _ value: Double) -> Double {
 }
 
 // dx and dy are the changes in source texels across adjacent output samples.
-func strength(_ dx: Pair, _ dy: Pair) -> Pair {
+func strength(_ dx: Pair, _ dy: Pair, chroma: Bool = false) -> Pair {
     let p = dx * dx + dy * dy
     let fade = 1 - smooth(1, 1.125 * 1.125, max(p.x, p.y))
-    func axis(_ s: Double) -> Double { fade * (1 - smooth(0.85 * 0.85, 0.95 * 0.95, s)) }
+    let low = chroma ? 0.55 : 0.85, high = chroma ? 0.70 : 0.95
+    func axis(_ s: Double) -> Double { fade * (1 - smooth(low * low, high * high, s)) }
     return Pair(axis(p.x), axis(p.y))
 }
 
@@ -142,6 +143,16 @@ func checkFilter() {
     }
     precondition(maxError < 1e-12)
     precondition(strength(Pair(1,0), Pair(0,1)) == zero)
+    precondition(strength(Pair(0.5,0), Pair(0,0.5), chroma: true) == one)
+    precondition(strength(Pair(0.7,0), Pair(0,0.7), chroma: true) == zero)
+    for i in 0...125 {
+        let d = Double(i) / 100
+        let dx = Pair(d,0), dy = Pair(0,0.5)
+        let uv = strength(dx, dy, chroma: true)
+        precondition(fetches(uv) <= fetches(strength(dx, dy)))
+        if d <= 0.55 { precondition(uv == one) }
+        if d >= 0.70 { precondition(uv.x == 0) }
+    }
     precondition(strength(Pair(0.6,0), Pair(0,0.8)) == one)
     precondition(strength(Pair(1.2,0), Pair(0,0.5)) == zero)
     precondition(limiter(Pair(0.8, 0), Pair(0, 0.85)) == 0)
@@ -180,7 +191,7 @@ struct Profile: Decodable {
 
 // Integrate over a tangent-space rectangle, weighting each cell by destination
 // sample density. Aligned stationary eyes, no mask, 4:2:0, full-frame QP map.
-func estimate(_ map: Profile.Map, _ box: [Double], _ eye: Pair) -> SIMD3<Double> {
+func estimate(_ map: Profile.Map, _ box: [Double], _ eye: Pair, chroma: Bool = false) -> SIMD3<Double> {
     let n = 256
     let span = Pair(box[0]+box[1], box[2]+box[3])
     let source = eye / span
@@ -191,7 +202,7 @@ func estimate(_ map: Profile.Map, _ box: [Double], _ eye: Pair) -> SIMD3<Double>
         for v in y {
             let dx = Pair(source.x / u, 0), dy = Pair(0, source.y / v)
             let a = 5 + fetches(baseline(dx, dy))
-            let b = fetches(strength(dx, dy)) + fetches(strength(dx/2, dy/2))
+            let b = fetches(strength(dx, dy)) + fetches(strength(dx/2, dy/2, chroma: chroma))
             let c = b + (casAmount(dx, dy) > 0 ? 4 : 0)
             counts += SIMD3(Double(a), Double(b), Double(c)) * (u * v)
             total += u*v
@@ -332,6 +343,9 @@ let cases = [(trade, Pair(1920,2368)), (trade, Pair(3424,3200)), (trade, Pair(31
 print("Modeled Y + UV bilinear fetches per output sample, baseline -> adaptive -> adaptive with CAS")
 for (box, eye) in cases {
     let pair = estimate(map, box, eye)
+    let reduced = estimate(map, box, eye, chroma: true)
+    precondition(reduced.y <= pair.y && reduced.z <= pair.z)
+    print(String(format: "Unkeyed 4:2:0 CAS off / on %.3f / %.3f", reduced.y, reduced.z))
     print(String(format: "%.0fx%.0f  %.3f -> %.3f -> %.3f", eye.x, eye.y, pair.x, pair.y, pair.z))
 }
 print("Reconstruction only, CAS off")
@@ -341,6 +355,7 @@ for (name, eye) in [("Balanced", Pair(1920, 2368)), ("Sharp", Pair(3424, 3200))]
     let dx = Pair(sx, 0), dy = Pair(0, sy)
     let a = baseline(dx, dy), b = strength(dx, dy)
     let before = fetches(a) + 5, after = fetches(b) + fetches(strength(dx / 2, dy / 2))
+    precondition(strength(dx / 2, dy / 2, chroma: true) == strength(dx / 2, dy / 2))
     print(String(format: "Trade-off \(name) center footprint %.4f x %.4f. Cubic weights %.3f x %.3f -> %.3f x %.3f",
                  sx, sy, a.x, a.y, b.x, b.y))
     print("Center Y + UV fetches \(before) -> \(after)")

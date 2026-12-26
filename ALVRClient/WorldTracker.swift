@@ -303,8 +303,20 @@ class WorldTracker {
     static let psvrInteractionProfile = alvr_path_string_to_id("/interaction_profiles/sony/playstation_vr2_sense_controller")
 
     // Face tracking
-    var fbFaceTracking = Array(repeating: Float(0.0), count: 70)
-    var fbFaceTrackingValid = false
+    private let faceLock = NSLock()
+    private var faceExpressions: [Float]?
+
+    func publishFaceExpressions(_ values: [Float]?) {
+        faceLock.lock()
+        faceExpressions = values?.count == 70 ? values : nil
+        faceLock.unlock()
+    }
+
+    private func faceSnapshot() -> [Float]? {
+        faceLock.lock()
+        defer { faceLock.unlock() }
+        return faceExpressions
+    }
     
     static let maxPrediction = 30 * NSEC_PER_MSEC
     static let deviceIdHead = alvr_path_string_to_id("/user/head")
@@ -1313,7 +1325,7 @@ class WorldTracker {
     ///
     /// Cheap and early-outs when no Steam Controller is connected, which is the
     /// normal case — this runs on every tracking submission.
-    func updateSteamControllerFusion(_ leftHand: HandAnchor?, _ rightHand: HandAnchor?, _ targetTs: Double) {
+    func updateSteamControllerFusion(at anchorTimestamp: Double) {
         guard let device = SteamControllerManager.shared.connectedDevices.first,
               let snapshot = device.snapshot() else {
             objc_sync_enter(steamControllerLock)
@@ -1342,8 +1354,22 @@ class WorldTracker {
         if heldRight || activity.right { steamControllerLastHeldTimeRight = now }
         objc_sync_exit(steamControllerLock)
 
-        let leftObs = handObservation(leftHand)
-        let rightObs = handObservation(rightHand)
+        // Only a connected Steam Controller with a current report needs hand samples.
+        var handPoses: (leftHand: HandAnchor?, rightHand: HandAnchor?) = (nil, nil)
+        if handTracking.state == .running {
+#if XCODE_BETA_16
+            if #available(visionOS 2.0, *) {
+                handPoses = handTracking.handAnchors(at: anchorTimestamp)
+            }
+            else {
+                handPoses = handTracking.latestAnchors
+            }
+#else
+            handPoses = handTracking.latestAnchors
+#endif
+        }
+        let leftObs = handObservation(handPoses.leftHand)
+        let rightObs = handObservation(handPoses.rightHand)
         let fused = steamControllerFuser.update(snapshot: snapshot,
                                                 left: leftObs,
                                                 right: rightObs,
@@ -2308,34 +2334,9 @@ class WorldTracker {
         let rightOrientation = simd_quaternion(rightTransform)
         let rightPosition = rightTransform.columns.3
         
-        let leftTransformHeadLocal = viewTransforms[0]
-        let rightTransformHeadLocal = viewTransforms[1]
-        
-        let leftOrientationHeadLocal = simd_quaternion(leftTransformHeadLocal)
-        let leftPositionHeadLocal = leftTransformHeadLocal.columns.3
-        let leftPoseHeadLocal = AlvrPose(leftOrientationHeadLocal, leftPositionHeadLocal)
-        let rightOrientationHeadLocal = simd_quaternion(rightTransformHeadLocal)
-        let rightPositionHeadLocal = rightTransformHeadLocal.columns.3
-        let rightPoseHeadLocal = AlvrPose(rightOrientationHeadLocal, rightPositionHeadLocal)
-        
-        var trackingMotions:[AlvrDeviceMotion] = []
-        var skeletonLeft:[AlvrPose]? = nil
-        var skeletonRight:[AlvrPose]? = nil
-        
-        var skeletonLeftPtr:UnsafeMutablePointer<AlvrPose>? = nil
-        var skeletonRightPtr:UnsafeMutablePointer<AlvrPose>? = nil
-        
-        var eyeGazeLeftPtr:UnsafeMutablePointer<AlvrPose>? = nil
-        var eyeGazeRightPtr:UnsafeMutablePointer<AlvrPose>? = nil
-        
-        var fbFaceExpressions:UnsafeMutablePointer<Float32>? = nil
-        
-        if self.fbFaceTrackingValid {
-            fbFaceExpressions = UnsafeMutablePointer<Float32>.allocate(capacity: 70)
-        }
-        
-        eyeGazeLeftPtr = UnsafeMutablePointer<AlvrPose>.allocate(capacity: 1)
-        eyeGazeRightPtr = UnsafeMutablePointer<AlvrPose>.allocate(capacity: 1)
+        var trackingMotions: [AlvrDeviceMotion] = []
+        trackingMotions.reserveCapacity(3)
+        let expressions = faceSnapshot()
 
         // MARK: - Gaze extraction stuff
 
@@ -2350,7 +2351,7 @@ class WorldTracker {
         let appleRight = appleOriginFromAnchor * viewTransforms[1]
 
         // TODO: Actually get this to be as accurate as the gaze ray, currently it is not.
-        if self.fbFaceTrackingValid {
+        if let expressions {
             var directionTargetL = simd_float3()
             var directionTargetR = simd_float3()
             
@@ -2384,11 +2385,11 @@ class WorldTracker {
             let outBasisL = simd_float3(0.0, 0.0, 1.0)
             let outBasisR = simd_float3(0.0, 0.0, 1.0)*/
             
-            var leftRightL = Float((-self.fbFaceTracking[XrFaceExpression2FB.eyesLookLeftR.rawValue] + self.fbFaceTracking[XrFaceExpression2FB.eyesLookRightR.rawValue]))
-            var leftRightR = Float((-self.fbFaceTracking[XrFaceExpression2FB.eyesLookLeftL.rawValue] + self.fbFaceTracking[XrFaceExpression2FB.eyesLookRightL.rawValue]))
+            var leftRightL = Float((-expressions[XrFaceExpression2FB.eyesLookLeftR.rawValue] + expressions[XrFaceExpression2FB.eyesLookRightR.rawValue]))
+            var leftRightR = Float((-expressions[XrFaceExpression2FB.eyesLookLeftL.rawValue] + expressions[XrFaceExpression2FB.eyesLookRightL.rawValue]))
             
-            let upDownLRaw = Float((-self.fbFaceTracking[XrFaceExpression2FB.eyesLookUpR.rawValue] + self.fbFaceTracking[XrFaceExpression2FB.eyesLookDownR.rawValue]))
-            let upDownRRaw = Float((-self.fbFaceTracking[XrFaceExpression2FB.eyesLookUpL.rawValue] + self.fbFaceTracking[XrFaceExpression2FB.eyesLookDownL.rawValue]))
+            let upDownLRaw = Float((-expressions[XrFaceExpression2FB.eyesLookUpR.rawValue] + expressions[XrFaceExpression2FB.eyesLookDownR.rawValue]))
+            let upDownRRaw = Float((-expressions[XrFaceExpression2FB.eyesLookUpL.rawValue] + expressions[XrFaceExpression2FB.eyesLookDownL.rawValue]))
             var upDownL = upDownLRaw//(upDownLRaw + upDownRRaw) * 0.5
             var upDownR = upDownRRaw//(upDownLRaw + upDownRRaw) * 0.5
             
@@ -2479,27 +2480,10 @@ class WorldTracker {
 
         }
 
-        eyeGazeLeftPtr?[0] = AlvrPose(qL, leftTransform.columns.3.asFloat3())
-        eyeGazeRightPtr?[0] = AlvrPose(qR, rightTransform.columns.3.asFloat3())
+        let eyeGazeLeft = AlvrPose(qL, leftTransform.columns.3.asFloat3())
+        let eyeGazeRight = AlvrPose(qR, rightTransform.columns.3.asFloat3())
         
-        // MARK: - Hand poses and various interop for Q3 heuristics
-        var handPoses: (leftHand: HandAnchor?, rightHand: HandAnchor?) = (nil, nil)
-        if handTracking.state == .running {
-#if XCODE_BETA_16
-            if #available(visionOS 2.0, *) {
-                handPoses = handTracking.handAnchors(at: anchorTimestamp)
-            }
-            else {
-                handPoses = handTracking.latestAnchors
-            }
-#else
-            handPoses = handTracking.latestAnchors
-#endif
-        }
-
-        // The Steam Controller has no anchor of its own, so its pose is solved
-        // here, where the hands that are holding it are already in hand.
-        updateSteamControllerFusion(handPoses.leftHand, handPoses.rightHand, anchorTimestamp)
+        updateSteamControllerFusion(at: anchorTimestamp)
 
         // Controllers override hand simulated controllers
         let controllerLeftMotion = controllerToAlvrDeviceMotion(true, controllerPredictionTimestamp)
@@ -2563,11 +2547,6 @@ class WorldTracker {
         trackingMotions.append(AlvrDeviceMotion(device_id: WorldTracker.deviceIdLeftForearm, pose: testPose, linear_velocity: (0, 0, 0), angular_velocity: (0, 0, 0)))
 #endif
         
-        let viewFovsPtr = UnsafeMutablePointer<AlvrViewParams>.allocate(capacity: 2)
-        viewFovsPtr[0] = AlvrViewParams(pose: leftPoseHeadLocal, fov: viewFovs[0])
-        viewFovsPtr[1] = AlvrViewParams(pose: rightPoseHeadLocal, fov: viewFovs[1])
-
-        //print((CACurrentMediaTime() - lastSentTime) * 1000.0)
         lastSentTime = CACurrentMediaTime()
         EventHandler.shared.lastRequestedTimestamp = reportedTargetTimestampNS
         
@@ -2586,47 +2565,32 @@ class WorldTracker {
             WorldTracker.shared.addDebuggablePose(convertSteamVRPoseToApple(motion.pose.asFloat4x4()), 0.1)
         }
         
-        if let skeletonLeft = skeletonLeft {
-            for pose in skeletonLeft {
-                WorldTracker.shared.addDebuggablePose(convertSteamVRPoseToApple(pose.asFloat4x4()), 0.01)
-            }
-        }
-        
-        if let skeletonRight = skeletonRight {
-            for pose in skeletonRight {
-                WorldTracker.shared.addDebuggablePose(convertSteamVRPoseToApple(pose.asFloat4x4()), 0.01)
-            }
-        }
-        
         var gazeDepth: Float = 1.0
-        
-        if let eyeGazeLeft = eyeGazeLeftPtr {
-            if let eyeGazeRight = eyeGazeRightPtr {
-                let matL = convertSteamVRPoseToApple(eyeGazeLeft[0].asFloat4x4())
-                let matR = convertSteamVRPoseToApple(eyeGazeRight[0].asFloat4x4())
-                gazeDepth = vergenceDepthTest2(matL, matR)
-                
-                //let leftOrigin = matL.columns.3.asFloat3()
-                //let rightOrigin = matR.columns.3.asFloat3()
-                let verifyAppleOriginFromAnchor = deviceAnchor.originFromAnchorTransform
-                let verifyAppleHeadPosition = verifyAppleOriginFromAnchor.columns.3.asFloat3()
-                let verifyLeftTransform = verifyAppleOriginFromAnchor * viewTransforms[0]
-                let verifyRightTransform = verifyAppleOriginFromAnchor * viewTransforms[1]
-                let leftOrigin = verifyLeftTransform.columns.3.asFloat3()
-                let rightOrigin = verifyRightTransform.columns.3.asFloat3()
-                let combinedOrigin = (leftOrigin+rightOrigin)*0.5
-                
-                var farL = (leftOrigin + (matL.columns.2.asFloat3() * -gazeDepth))
-                var farR = (rightOrigin + (matR.columns.2.asFloat3() * -gazeDepth))
-                var combined = ((farL + farR) * 0.5).asFloat4x4()
-                
-                WorldTracker.shared.addDebuggablePose(combined, 0.01)
-                print("depth", gazeDepth)
-            }
+        do {
+            let matL = convertSteamVRPoseToApple(eyeGazeLeft.asFloat4x4())
+            let matR = convertSteamVRPoseToApple(eyeGazeRight.asFloat4x4())
+            gazeDepth = vergenceDepthTest2(matL, matR)
+
+            //let leftOrigin = matL.columns.3.asFloat3()
+            //let rightOrigin = matR.columns.3.asFloat3()
+            let verifyAppleOriginFromAnchor = deviceAnchor.originFromAnchorTransform
+            let verifyAppleHeadPosition = verifyAppleOriginFromAnchor.columns.3.asFloat3()
+            let verifyLeftTransform = verifyAppleOriginFromAnchor * viewTransforms[0]
+            let verifyRightTransform = verifyAppleOriginFromAnchor * viewTransforms[1]
+            let leftOrigin = verifyLeftTransform.columns.3.asFloat3()
+            let rightOrigin = verifyRightTransform.columns.3.asFloat3()
+            let combinedOrigin = (leftOrigin+rightOrigin)*0.5
+
+            var farL = (leftOrigin + (matL.columns.2.asFloat3() * -gazeDepth))
+            var farR = (rightOrigin + (matR.columns.2.asFloat3() * -gazeDepth))
+            var combined = ((farL + farR) * 0.5).asFloat4x4()
+
+            WorldTracker.shared.addDebuggablePose(combined, 0.01)
+            print("depth", gazeDepth)
         }
         
-        if let eyeGazeLeft = eyeGazeLeftPtr {
-            let matL = convertSteamVRPoseToApple(eyeGazeLeft[0].asFloat4x4())
+        do {
+            let matL = convertSteamVRPoseToApple(eyeGazeLeft.asFloat4x4())
             var matLNear = matL
             var matLFar = matL
             
@@ -2650,8 +2614,8 @@ class WorldTracker {
             
         }
         
-        if let eyeGazeRight = eyeGazeRightPtr {
-            let matR = convertSteamVRPoseToApple(eyeGazeRight[0].asFloat4x4())
+        do {
+            let matR = convertSteamVRPoseToApple(eyeGazeRight.asFloat4x4())
             var matRNear = matR
             var matRFar = matR
             
@@ -2677,32 +2641,28 @@ class WorldTracker {
         WorldTracker.shared.unlockDebuggables()
 #endif
 
-        // Send face tracking
-        if self.fbFaceTrackingValid {
-            for i in 0..<70 {
-                fbFaceExpressions?[i] = self.fbFaceTracking[i]
+        // Capture values, never heap pointers. The worker can replace pending work
+        // before running it. Only the synchronous C call borrows the pointers.
+        EventHandler.shared.outgoingWorker.enqueue { [trackingMotions] in
+            withUnsafePointer(to: eyeGazeLeft) { left in
+                withUnsafePointer(to: eyeGazeRight) { right in
+                    func send(_ face: UnsafePointer<Float>?) {
+                        alvr_send_tracking_and_face_data(reportedTargetTimestampNS, trackingMotions,
+                                                         UInt64(trackingMotions.count), nil, [left, right], face)
+                    }
+                    if let expressions {
+                        expressions.withUnsafeBufferPointer { send($0.baseAddress) }
+                    } else {
+                        send(nil)
+                    }
+                }
             }
-        }
-
-        EventHandler.shared.outgoingWorker.enqueue {
-            // Old API, currently in master/v20
-            //alvr_send_tracking(reportedTargetTimestampNS, trackingMotions, UInt64(trackingMotions.count), [UnsafePointer(skeletonLeftPtr), UnsafePointer(skeletonRightPtr)], [UnsafePointer(eyeGazeLeftPtr), UnsafePointer(eyeGazeRightPtr)])
-            
-            // New API, not upstreamed
-            alvr_send_tracking_and_face_data(reportedTargetTimestampNS, trackingMotions, UInt64(trackingMotions.count), [UnsafePointer(skeletonLeftPtr), UnsafePointer(skeletonRightPtr)], [UnsafePointer(eyeGazeLeftPtr), UnsafePointer(eyeGazeRightPtr)], UnsafePointer(fbFaceExpressions))
 
             if self.needsRecenterTrigger {
                 // TODO raycast to the nearest wall/TV
                 alvr_send_playspace(2.0, 2.0)
                 self.needsRecenterTrigger = false
             }
-
-            viewFovsPtr.deallocate()
-            eyeGazeLeftPtr?.deallocate()
-            eyeGazeRightPtr?.deallocate()
-            skeletonLeftPtr?.deallocate()
-            skeletonRightPtr?.deallocate()
-            fbFaceExpressions?.deallocate()
         }
         
         return appleOriginFromAnchor
@@ -2719,11 +2679,10 @@ class WorldTracker {
         let rightPositionHeadLocal = rightTransformHeadLocal.columns.3
         let rightPoseHeadLocal = AlvrPose(rightOrientationHeadLocal, rightPositionHeadLocal)
         
-        let viewFovsPtr = UnsafeMutablePointer<AlvrViewParams>.allocate(capacity: 2)
-        viewFovsPtr[0] = AlvrViewParams(pose: leftPoseHeadLocal, fov: viewFovs[0])
-        viewFovsPtr[1] = AlvrViewParams(pose: rightPoseHeadLocal, fov: viewFovs[1])
-        
-        alvr_send_view_params(UnsafePointer(viewFovsPtr))
+        alvr_send_view_params([
+            AlvrViewParams(pose: leftPoseHeadLocal, fov: viewFovs[0]),
+            AlvrViewParams(pose: rightPoseHeadLocal, fov: viewFovs[1])
+        ])
     }
     
     // We want video frames ASAP, so we send a fake view pose/FOVs to keep the frames coming

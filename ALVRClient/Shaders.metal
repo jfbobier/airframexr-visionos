@@ -378,7 +378,7 @@ static half2 limitedCorrection(half2 center, half2 lo, half2 hi, half phase, hal
     return mix(delta, clamp(delta, -limit, limit), half2(amount));
 }
 
-static half2 sampleVideoPlane(texture2d<half> tex, float2 uv, float eyeStart, float2 uvFootprint2) {
+static half2 sampleVideoPlane(texture2d<half> tex, float2 uv, float eyeStart, float2 uvFootprint2, bool chroma) {
     constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear, mip_filter::none);
     const float2 size = float2(tex.get_width(), tex.get_height());
     const float2 footprint2 = uvFootprint2 * size * size;
@@ -386,7 +386,12 @@ static half2 sampleVideoPlane(texture2d<half> tex, float2 uv, float eyeStart, fl
     // either axis is undersampled, taper the whole kernel back to bilinear.
     const float largest = max(footprint2.x, footprint2.y);
     const float fade = 1.0f - smoothstep(1.0f, 1.125f * 1.125f, largest);
-    const float2 strength = fade * (1.0f - smoothstep(float2(0.85f * 0.85f), float2(0.95f * 0.95f), footprint2));
+    // For unkeyed video, keep full cubic colour at the optical centre of
+    // the 4:2:0 profiles and retire the outer taps earlier in the periphery.
+    // A key must always see the same reconstruction for the frame and ring.
+    const float low = chroma ? 0.55f : 0.85f;
+    const float high = chroma ? 0.70f : 0.95f;
+    const float2 strength = fade * (1.0f - smoothstep(float2(low * low), float2(high * high), footprint2));
 
     // Texture clamp alone allows taps to cross the internal eye boundary.
     const float2 limit = videoLimit(size);
@@ -397,7 +402,8 @@ static half2 sampleVideoPlane(texture2d<half> tex, float2 uv, float eyeStart, fl
 
     // Preserve full cubic in both axes. Limit new lobes as we approach
     // the old switch to bilinear, where a halo would be a regression.
-    const half amount = half(smoothstep(0.85f * 0.85f, 0.90f * 0.90f, largest));
+    const float limitEnd = chroma ? 0.60f : 0.90f;
+    const half amount = half(smoothstep(low * low, limitEnd * limitEnd, largest));
     const float2 base = floor(pos - 0.5f) + 0.5f;
     const float2 f = pos - base;
     // Blend the 1D Catmull-Rom weights with linear weights before combining
@@ -459,8 +465,10 @@ half4 videoFrameBiPlanar(float2 texCoord, float eyeStart, texture2d<half> in_tex
     // Differentiate the packed UV before clamping. Each plane measures its own footprint.
     const float2 dx = dfdx(uv), dy = dfdy(uv);
     const float2 uvFootprint2 = dx * dx + dy * dy;
-    const half y = sampleVideoPlane(in_tex_y, uv, eyeStart, uvFootprint2).r;
-    const half2 cbcr = sampleVideoPlane(in_tex_uv, uv, eyeStart, uvFootprint2);
+    const half y = sampleVideoPlane(in_tex_y, uv, eyeStart, uvFootprint2, false).r;
+    const bool subsampled = in_tex_uv.get_width() * 2u == in_tex_y.get_width() &&
+                            in_tex_uv.get_height() * 2u == in_tex_y.get_height();
+    const half2 cbcr = sampleVideoPlane(in_tex_uv, uv, eyeStart, uvFootprint2, subsampled && !CHROMAKEY_ENABLED);
     half4 ycbcr = half4(y, cbcr, 1.0h);
 
     const matrix_half4x4 transform = matrix_half4x4(

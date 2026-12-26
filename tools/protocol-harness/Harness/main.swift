@@ -1,7 +1,7 @@
 // Protocol harness for the visionOS client: the real ALVRClient/EventHandler.swift against a scripted streamer
 // (FakeCore.swift) and a render-loop model (DisplaySim.swift). Linux, no Mac, no headset.
 //
-//   protocol_harness list | settings | policy
+//   protocol_harness list | settings | policy | pacing
 //   protocol_harness run <scenario> [--out DIR] [--echo]
 // Exit codes: 0 pass, 1 fail (checks), 42 the client called exit() (a finding), anything else = crash (signal).
 
@@ -452,12 +452,13 @@ if args.dropFirst().first == "settings" {
             var event = AlvrEvent()
             event.STREAMING_STARTED = StreamingStarted_Body(tag: AlvrEvent_Tag(ALVR_EVENT_STREAMING_STARTED.rawValue),
                 view_width: wide ? 3424 : 960, view_height: 2048, refresh_rate_hint: wide ? 100 : 90,
-                encoding_gamma: 1.2, enable_foveated_encoding: false, enable_hdr: false)
+                encoding_gamma: 1.2, enable_foveated_encoding: false, enable_hdr: false, visionos_telemetry: wide)
             FakeCore.shared.push(event)
             waitForStream(true)
             let stream = eh.currentStream!
             verify(stream)
             precondition(stream !== previous)
+            precondition(stream.pacing.takeTelemetry(quality: 1).isEmpty == !wide)
             if let previous {
                 let stale = QueuedFrame(imageBuffer: CVImageBuffer(frameIndex: 1, timestamp: 7), timestamp: 7,
                                         viewParamsValid: false, viewParams: [])
@@ -468,6 +469,9 @@ if args.dropFirst().first == "settings" {
                 precondition(!eh.markSubmitted(7, stream: previous))
             }
             precondition(eh.markSubmitted(7, stream: stream))
+            _ = eh.pollFrameForDisplay(timeout: 0, stream: stream)
+            eh.tickWindowStart = CACurrentMediaTime() - 11
+            eh.reportTicksIfDue(stream: stream, quality: 1)
             previous = stream
             event.tag = AlvrEvent_Tag(ALVR_EVENT_STREAMING_STOPPED.rawValue)
             FakeCore.shared.push(event)
@@ -475,7 +479,69 @@ if args.dropFirst().first == "settings" {
             verify(stream)
         }
     }
-    Swift.print("100 stream restarts, concurrent settings reads and stale frame checks passed")
+    precondition(HarnessStats.shared.get("basic_ticks") == 50)
+    precondition(HarnessStats.shared.get("debug_ticks") == 50)
+    Swift.print("100 restarts, concurrent settings, stale frames and 50 debug / 50 basic reports passed")
+    Glibc.exit(0)
+}
+
+if args.dropFirst().first == "pacing" {
+    func frame(_ kind: PictureKind) -> QueuedFrame {
+        QueuedFrame(pictureKind: kind, imageBuffer: CVImageBuffer(frameIndex: 1, timestamp: 7),
+                    timestamp: 7, viewParamsValid: false, viewParams: [])
+    }
+    let full = [frame(.generated), frame(.real)]
+    var q = QueueCatchUp()
+    for _ in 1...29 { precondition(!q.shouldDrop(full, now: 1)) }
+    precondition(!q.shouldDrop([frame(.real)], now: 1))
+    for _ in 1...29 { precondition(!q.shouldDrop(full, now: 1)) }
+    precondition(q.shouldDrop(full, now: 1))
+    for _ in 1...120 { precondition(!q.shouldDrop(full, now: 1.99)) }
+    for _ in 1...35 {
+        precondition(!q.shouldDrop([frame(.real), frame(.generated)], now: 2))
+        precondition(!q.shouldDrop([frame(.unknown), frame(.real)], now: 2))
+    }
+    precondition(q.shouldDrop([frame(.real), frame(.real)], now: 2))
+
+    let pacing = FramePacing(telemetry: true)
+    let silent = FramePacing(telemetry: false)
+    precondition(pacing.budget(until: 1.2, now: 1) == 0.008)
+    precondition(pacing.budget(until: 0.99, now: 1) == 0)
+    precondition(pacing.budget(until: 1.006, now: 1) < 0.0041)
+    var presentation = 100.0
+    func simulate(_ n: Int, gpu: Double, missed: Bool) {
+        for _ in 0..<n {
+            presentation += 0.010
+            let end = presentation - (missed ? 0.0001 : 0.002)
+            for p in [pacing, silent] {
+                p.record(picked: end - gpu - 0.001, start: end - gpu, end: end,
+                         deadline: presentation - 0.001, presentation: presentation)
+            }
+        }
+        precondition(silent.requestedQuality == pacing.requestedQuality)
+        precondition(silent.takeTelemetry(quality: 1).isEmpty)
+    }
+    simulate(121, gpu: 0.0012, missed: true)
+    precondition(pacing.requestedQuality == 1)
+    simulate(120, gpu: 0.0062, missed: true)
+    precondition(pacing.requestedQuality == 0.95)
+    precondition(pacing.budget(until: 1.009, now: 1) < 0.002)
+    simulate(360, gpu: 0.0062, missed: true)
+    precondition(pacing.requestedQuality == 0.85)
+    simulate(480 * 3, gpu: 0.0012, missed: false)
+    precondition(pacing.requestedQuality == 1)
+    pacing.picked(wait: 0.001, wasFull: true, caughtUp: true)
+    pacing.reusedTexture()
+    let detail = pacing.takeTelemetry(quality: 1)
+    let data = Data(("{\"v\":1" + detail + "}").utf8)
+    let obj = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+    let perf = obj["perf"] as! [String: Int]
+    precondition(perf["miss"] == 601 && perf["samples"] == 2041 && perf["late"] == 0)
+    precondition(perf["full"] == 1 && perf["catchup"] == 1 && perf["reuse"] == 1)
+    precondition(perf["wait_us"] == 1000 && perf["q"] == 100)
+    precondition((6200...6300).contains(perf["gpu95_us"]!))
+    precondition(pacing.takeTelemetry(quality: nil).contains("\"samples\":0"))
+    Swift.print("Deadline, quality, catch-up and telemetry checks passed")
     Glibc.exit(0)
 }
 
@@ -510,7 +576,7 @@ if args.count < 2 || args[1] == "list" {
     Glibc.exit(0)
 }
 guard args[1] == "run", args.count >= 3, let sc = scenarios.first(where: { $0.name == args[2] }) else {
-    Swift.print("usage: protocol_harness list | settings | policy | run <scenario> [--out DIR] [--echo]")
+    Swift.print("usage: protocol_harness list | settings | policy | pacing | run <scenario> [--out DIR] [--echo]")
     Glibc.exit(3)
 }
 let outDir = argValue("--out") ?? "."

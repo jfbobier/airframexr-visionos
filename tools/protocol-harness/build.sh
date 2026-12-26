@@ -14,7 +14,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 SWIFTC="${SWIFTC:-$(command -v swiftc-linux || command -v swiftc)}"
 # Fail early if the Linux model drifts from the renderer again.
-poll=$(grep -Eo 'pollFrameForDisplay\(timeout: [0-9.]+, stream: stream\)' "$REPO/ALVRClient/Renderer.swift")
+poll=$(grep -Eo 'pollFrameForDisplay\(timeout: FramePacing\.maximumWait, stream: stream, deadline: predictedDeadline\)' "$REPO/ALVRClient/Renderer.swift")
 if [[ -z "$poll" ]] || ! grep -Fq "$poll" "$HERE/Harness/DisplaySim.swift"; then
     echo "DisplaySim must use the same poll timeout as Renderer.swift" >&2
     exit 1
@@ -50,7 +50,7 @@ done
     sed '/^import Metal/d; /^struct Warp/,$d' "$REPO/ALVRClient/FFR.swift"
     cat "$REPO/ALVRClient/Settings.swift"
 } > "$MOD/StreamSettings.swift"
-CLIENT=("$REPO/ALVRClient/EventHandler.swift" "$REPO/ALVRClient/Extensions/Codable.swift" "$MOD/StreamSettings.swift")
+CLIENT=("$REPO/ALVRClient/EventHandler.swift" "$REPO/ALVRClient/FramePacing.swift" "$REPO/ALVRClient/Extensions/Codable.swift" "$MOD/StreamSettings.swift")
 
 "$SWIFTC" "${COMMON[@]}" -g -module-name Harness \
     "${CLIENT[@]}" "$HERE/Harness/AppStubs.swift" "$HERE/Harness/FakeCore.swift" "$HERE/Harness/DisplaySim.swift" \

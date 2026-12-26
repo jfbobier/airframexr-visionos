@@ -5,10 +5,23 @@ The PC runs the game through AirFrameXR's OpenXR runtime, handles frame generati
 for video encoding and streams the picture over ALVR v20. This visionOS client displays it and sends back
 head tracking and input from PlayStation VR2 Sense controllers, a Steam Controller or a gamepad.
 
-This experimental branch is based on the 2.1.0 client. The version notes below describe earlier releases.
+## What's new in 2.1.1
 
-[How the visionOS client works](docs/ARCHITECTURE.md) follows a frame from the PC to the headset and explains
-how the client handles tracking, Metal rendering, proximity warnings and reconnects.
+The client automatically adapts its frame wait and render quality to the time available.
+It can recover from a persistently full queue and reduce peripheral colour sampling for
+unkeyed 4:2:0 video. The [2.1.1 streamer](https://github.com/jfbobier/AirFrameXR/tree/2.1.1)
+can request detailed headset telemetry. This defaults to off.
+
+- [How the visionOS client works](docs/ARCHITECTURE.md) follows a picture from the PC to the
+  display and explains the single-pass Metal renderer, tracking, proximity warnings and reconnects.
+- [Choosing a picture](docs/PICTURE_POLICY.md) explains when the client waits, reuses a picture
+  or drops one to reduce latency.
+- [Headset telemetry](docs/ARCHITECTURE.md#headset-telemetry) explains how to capture and read the
+  ten-second `headset ticks` summary in the game's log. Enable **Debug** on the PC and reconnect,
+  or launch the streamer with `AIRFRAMEXR_HEADSET_TELEMETRY=1`.
+
+The release notes further down describe earlier versions. The current tuning still needs a
+Vision Pro comparison at matched stream resolution, refresh rate and sharpening.
 
 ## Credits
 
@@ -28,12 +41,10 @@ to Metal luma sampling. Copyright (c) 2017-2019 Advanced Micro Devices, Inc. See
 **Picture**
 
 - Metal renderer only. The RealityKit renderer and its options are removed, so there is one code path to tune.
-- Render quality at its ceiling (2.1.1): the layer was configured for quality 1.0 but never asked to draw at it, so it drew at the
-  device default (1888 x 1792 physical pixels per eye against 2496 x 2432 on a 2025 beta; possibly 1.0 already on current visionOS).
-  On visionOS 26 or later with foveation enabled, the app requests the layer's configured maximum once the layer runs.
-  It logs the requested quality and drawable size. Each 10 s `va_ticks` window reports valid GPU samples, mean and maximum
-  GPU time, finishes past the rendering deadline and finishes past presentation. Look for `headset render` in the streamer
-  log in the third window and during overruns. The counts use GPU completion timestamps. They do not measure displayed drops.
+- The client starts at render quality 1.0 with display foveation on visionOS 26 or later. Sustained GPU overruns
+  can reduce the requested quality in 0.05 steps to 0.85. Clean windows bring it back up.
+- Frame selection reserves time for rendering before the deadline, with an 8 ms maximum wait. A persistently full
+  queue can drop one old picture when a real picture is ready. A repeat reuses the previous Metal texture bindings.
 - Vertical field of view the right way up (2.1.1): on visionOS 2+ the frustum read from the projection matrix came back bottom before
   top while every reader takes top first, so the app declared the vertical frustum upside down; with no streamer box the stream then
   covered the band the display does not show and left the other edge to the stretched border. Needs the chart check on the headset.
@@ -57,15 +68,16 @@ to Metal luma sampling. Copyright (c) 2017-2019 Advanced Micro Devices, Inc. See
   declared box per axis: less angle for the same stream (denser pixels, a cheaper game) at the price of the edges, more
   angle (above 1.0) the other way. With both equal the result is the same as the single FoV Scale of 1.3.5. They are read when
   you press Enter.
-- The chroma key is taken from the streamer's settings (`video.passthrough`), so the key colour and distance are
-  set once, on the PC. Keyed pixels are written transparent and everything the frame does not cover is black:
-  you see the room between games (the streamer's idle colour) and around the desktop mirror's screen (its
-  background is that colour), never past the frame's edge, and a game, which paints its own picture, is opaque.
+- The streamer's `video.passthrough` setting supplies the chroma key when the client accepts it.
+  With a key active, the border follows the opacity of the nearest picture edge. The room can
+  show through the idle colour all the way to the edge of the display. With the key off, the area
+  outside the picture stays black. Keyed video keeps the full chroma filter.
 
 **Space**
 
-- Floor height: the height the headset reports is shown live in the window, with a manual offset (plus or minus
-  50 cm) that is added to it. The sum is what the game sees as your eye height.
+- The Entry window shows head height above the floor and a manual offset of up to 50 cm in
+  either direction. It uses the last saved reading when live tracking is unavailable. The offset
+  changes eye height in the game. Proximity warnings use the physical room coordinates.
 - Head pose as stock: the head is sampled at the display time; the client core predicts by the pipeline latency.
 
 **Hands and controllers**

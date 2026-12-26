@@ -6,6 +6,21 @@ Run `bash tools/qp-sampling/check-warp.sh` from the client root to check alignme
 
 **Try Trade-off Sharp first.** With this example's field of view and 3424 × 3200 source pixels per eye, the saved Vision Pro rate map predicts almost one source texel per center sample horizontally and 0.876 vertically. The old filter applies bilinear interpolation on both axes. The experiment keeps that horizontal kernel and sharpens the vertical reconstruction. A CPU replay of compressed frames at approximately this scale improved luma PSNR by a median of **0.56 dB**. The GPU cost and visible effect on Vision Pro are still open.
 
+## Peripheral chroma on 2.1.1
+
+For unkeyed bi-planar 4:2:0, the chroma filter tapers each axis from cubic to bilinear over
+0.55–0.70 chroma texels per output sample. Luma, keyed video and other subsampling layouts
+retain their previous thresholds. The example centre footprints below retain the full chroma
+kernel. The Swift model reads the PC rate map and prints a separate unkeyed result.
+
+| Trade-off profile | Previous mean reads | New mean reads | New mean with CAS |
+| --- | ---: | ---: | ---: |
+| Balanced | 7.572 | 7.404 | 9.907 |
+| Sharp | 5.372 | 5.106 | 6.636 |
+
+These counts use the same unwarped profile model as the historical comparison below.
+Check coloured text and peripheral edges on hardware. GPU savings remain unmeasured.
+
 ## Live CAS sharpening
 
 The original 1.4 implementation was in commit `3201948` on a separate branch. The 2.1.0 base lacks that change. The PC still has the **Sharpen in headset** checkbox on the Vision Pro field-of-view card. Its setting is `video.client_sharpen` and the current PC default is on. The independent PC sharpening slider is `display.sharpening`.

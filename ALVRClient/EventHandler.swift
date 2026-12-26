@@ -163,9 +163,8 @@ class EventHandler: ObservableObject {
 
     var frameQueue = [QueuedFrame]()
     var frameQueueLastTimestamp: UInt64 = 0
-    /// After a stall (a display rate switch, a slow frame) the queue holds 2 and arrivals match the display rate, so it never drains and
-    /// every tick shows a frame a period older than it has to be. With this on, a pick that finds 2 queued frames shows the newer and
-    /// discards the older (the queue never stays above 1 for long); a steady stream does not reach it.
+    // The harness can still exercise aggressive catch-up independently.
+    private var catchUp = QueueCatchUp()
     static var catchUpPick = false
     var catchUpDrops = 0         // frames discarded by that rule (read under frameQueueLock)
 
@@ -182,72 +181,34 @@ class EventHandler: ObservableObject {
     #endif
     private var tickDropsReported = 0
 
-    // Completion handlers report GPU timestamps. A delayed callback does not make a frame late.
-    private struct RenderStats {
-        var count = 0, pastDeadline = 0, late = 0
-        var gpuSum = 0.0, gpuMax = 0.0
-        var gpuMean: Double { count > 0 ? gpuSum / Double(count) : 0 }
-    }
-
-    private let renderStatsLock = NSLock()
-    private var renderStats = RenderStats()
-    private var renderWindows = 0
-
-    func recordRender(start: Double, end: Double, deadline: Double, presentation: Double) {
-        guard start > 0, end.isFinite, end > start else { return }
-        let gpuMs = (end - start) * 1000
-        renderStatsLock.lock()
-        renderStats.count += 1
-        renderStats.gpuSum += gpuMs
-        renderStats.gpuMax = max(renderStats.gpuMax, gpuMs)
-        if end > deadline { renderStats.pastDeadline += 1 }
-        if end > presentation { renderStats.late += 1 }
-        renderStatsLock.unlock()
-    }
-
-    private func takeRenderStats() -> RenderStats {
-        renderStatsLock.lock()
-        let snapshot = renderStats
-        renderStats = RenderStats()
-        renderStatsLock.unlock()
-        return snapshot
-    }
+    private weak var countingStream: StreamSettings?
 
     /// Render thread, once per tick after the pick: sends the window when 10 s have passed.
-    func reportTicksIfDue(streaming: Bool) {
+    func reportTicksIfDue(stream: StreamSettings?, quality: Float? = nil) {
+        guard let stream, countingStream === stream else { return }
         let now = CACurrentMediaTime()
-        if !streaming {
-            tickFresh = 0; tickResubmit = 0; tickReprojected = 0; tickNone = 0; tickWindowStart = 0
-            _ = takeRenderStats()
-            renderWindows = 0
-            return
-        }
-        if tickWindowStart == 0 { tickWindowStart = now; return }
         let dt = now - tickWindowStart
         if dt < 10 { return }
         let ticks = tickFresh + tickResubmit + tickReprojected + tickNone
         objc_sync_enter(frameQueueLock)
+        guard activeStream === stream else {
+            objc_sync_exit(frameQueueLock)
+            return
+        }
         let drops = queueOverflowDrops + catchUpDrops
         #if AIRFRAMEXR_TELEMETRY
         let saved = savedEndpoints
         savedEndpoints = 0
         #endif
         objc_sync_exit(frameQueueLock)
-        // the render cost rides in the same line (a streamer that does not know the fields ignores them)
-        let gpu = takeRenderStats()
-        let line = String(format: "va_ticks {\"v\":1,\"client\":\"visionos\",\"t\":%.2f,\"ticks\":%d,\"fresh\":%d,\"resubmit\":%d,\"reprojected\":%d,\"none\":%d,\"drops\":%d,\"gpu_mean_ms\":%.2f,\"gpu_max_ms\":%.2f,\"gpu_samples\":%d,\"gpu_past_deadline\":%d,\"late\":%d}",
-                          dt, ticks, tickFresh, tickResubmit, tickReprojected, tickNone, drops - tickDropsReported,
-                          gpu.gpuMean, gpu.gpuMax, gpu.count, gpu.pastDeadline, gpu.late)
-        tickDropsReported = drops
-        // The host summarizes va_ticks without its GPU fields. Report a steady-state sample and overruns separately.
-        renderWindows += 1
-        if gpu.count > 0 && (gpu.pastDeadline > 0 || gpu.late > 0 || renderWindows == 3) {
-            streamLog(String(format: "headset render (%.0f s): %d frames, GPU mean %.2f ms, max %.2f ms, %d past rendering deadline, %d past presentation",
-                             dt, gpu.count, gpu.gpuMean, gpu.gpuMax, gpu.pastDeadline, gpu.late))
-        }
         #if AIRFRAMEXR_TELEMETRY
-        streamLog("policy window \(dt)s retained_real=\(saved)")
+        let experiment = stream.start.visionos_telemetry ? #","retained_real":\#(saved)"# : ""
+        #else
+        let experiment = ""
         #endif
+        let extra = stream.pacing.takeTelemetry(quality: quality) + experiment
+        let line = #"va_ticks {"v":1,"client":"visionos","t":\#(dt),"ticks":\#(ticks),"fresh":\#(tickFresh),"resubmit":\#(tickResubmit),"reprojected":\#(tickReprojected),"none":\#(tickNone),"drops":\#(drops - tickDropsReported)\#(extra)}"#
+        tickDropsReported = drops
         tickFresh = 0; tickResubmit = 0; tickReprojected = 0; tickNone = 0; tickWindowStart = now
         line.withCString { alvr_log(UInt8(ALVR_LOG_LEVEL_ERROR.rawValue), $0) }   // errors are what the client forwards to the streamer's log
     }
@@ -569,27 +530,46 @@ class EventHandler: ObservableObject {
         case reprojected(QueuedFrame)
     }
 
-    /// Render thread: waits up to `timeout` for a decoded frame. Everything it reads (queue, last shown frame, last
-    /// submitted timestamp) is written by other threads (decoder output, command-buffer completion, stream stop), so
-    /// every read happens under frameQueueLock and the last shown frame is read once.
-    func pollFrameForDisplay(timeout: Double, stream: StreamSettings?) -> DisplayPick {
+    /// Test the queue once even if the deadline has passed. Only the render
+    /// thread updates the window counters. All queue access stays under the lock.
+    func pollFrameForDisplay(timeout: Double, stream: StreamSettings?, deadline: Double = 0) -> DisplayPick {
+        guard let stream else { return .none }
         let startPollTime = CACurrentMediaTime()
+        let budget = min(timeout, stream.pacing.budget(until: deadline, now: startPollTime))
+        var firstProbe = true, wasFull = false, caughtUp = false
+        defer {
+            if stream.start.visionos_telemetry {
+                stream.pacing.picked(wait: CACurrentMediaTime() - startPollTime, wasFull: wasFull, caughtUp: caughtUp)
+            }
+        }
         while true {
-            sched_yield()
             objc_sync_enter(frameQueueLock)
             guard activeStream === stream else {
                 objc_sync_exit(frameQueueLock)
-                tickNone += 1
                 return .none
             }
+            if firstProbe && countingStream !== stream {
+                countingStream = stream
+                tickFresh = 0
+                tickResubmit = 0
+                tickReprojected = 0
+                tickNone = 0
+                tickWindowStart = startPollTime
+                tickDropsReported = queueOverflowDrops + catchUpDrops
+            }
             // If visionOS skipped our last frame, let the queue fill up a bit
+            wasFull = frameQueue.count == 2
+            // Count consecutive display ticks, never iterations of the wait loop.
+            let drain = firstProbe && catchUp.shouldDrop(frameQueue, now: startPollTime)
+            firstProbe = false
             if let last = lastQueuedFrame, last.timestamp != lastSubmittedTimestamp && frameQueue.count < 2 {
                 objc_sync_exit(frameQueueLock)
                 tickResubmit += 1
                 return .resubmit(last)
             }
             if !frameQueue.isEmpty {
-                if EventHandler.catchUpPick && frameQueue.count >= 2 {
+                if wasFull && (drain || EventHandler.catchUpPick) {
+                    caughtUp = true
                     catchUpDrops += frameQueue.count - 1
                     frameQueue.removeFirst(frameQueue.count - 1)
                 }
@@ -600,11 +580,12 @@ class EventHandler: ObservableObject {
             }
             let last = lastQueuedFrame
             objc_sync_exit(frameQueueLock)
-            if CACurrentMediaTime() - startPollTime > timeout {
+            if CACurrentMediaTime() - startPollTime >= budget {
                 // Recycle old frame with old timestamp/anchor (visionOS doesn't do timewarp for us?)
                 if last != nil { tickReprojected += 1 } else { tickNone += 1 }
                 return last.map { .reprojected($0) } ?? .none
             }
+            sched_yield()
         }
     }
 
@@ -703,7 +684,7 @@ class EventHandler: ObservableObject {
                                                   frameQueue[1].pictureKind, frame.pictureKind)
             frameQueue.remove(at: index)
             #if AIRFRAMEXR_TELEMETRY
-            if index == 1 { savedEndpoints += 1 }
+            if index == 1 && activeStream?.start.visionos_telemetry == true { savedEndpoints += 1 }
             #endif
             queueOverflowDrops += 1
         }
@@ -1099,6 +1080,10 @@ class EventHandler: ObservableObject {
                 objc_sync_enter(frameQueueLock)
                 let wasActive = activeStream != nil
                 activeStream = stream
+                catchUp = QueueCatchUp()
+                #if AIRFRAMEXR_TELEMETRY
+                savedEndpoints = 0
+                #endif
                 objc_sync_exit(frameQueueLock)
                 if !wasActive {
                     resetEncoding()
