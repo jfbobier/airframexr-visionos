@@ -17,8 +17,9 @@ can request detailed headset telemetry. This defaults to off.
 - [Choosing a picture](docs/PICTURE_POLICY.md) explains when the client waits, reuses a picture
   or drops one to reduce latency.
 - [Headset telemetry](docs/ARCHITECTURE.md#headset-telemetry) explains how to capture and read the
-  ten-second `headset ticks` summary in the game's log. Enable **Debug** on the PC and reconnect,
-  or launch the streamer with `AIRFRAMEXR_HEADSET_TELEMETRY=1`.
+  ten-second `headset ticks` summary in the game's log.
+  Check **HMD** under **Debug logging** at the bottom of the streamer window and reconnect.
+  Leave **PC** off to collect headset details alone.
 
 The release notes further down describe earlier versions. The current tuning still needs a
 Vision Pro comparison at matched stream resolution, refresh rate and sharpening.

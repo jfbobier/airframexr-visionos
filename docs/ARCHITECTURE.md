@@ -289,20 +289,25 @@ It does not add a per-frame log or send images, poses or controller values in th
 #### Capture a report
 
 1. Use a compatible [AirFrameXR streamer](https://github.com/jfbobier/AirFrameXR/tree/2.1.1).
-   Enable **Debug** on the PC, or launch the streamer with `AIRFRAMEXR_HEADSET_TELEMETRY=1`
-   in its environment to request headset detail independently of PC debug logging.
-2. Connect the headset. If you changed **Debug** during a session, reconnect. If you changed the
-   environment, restart the streamer with that environment first.
+   In the footer, check **HMD** under **Debug logging**. Leave **PC** off to collect only
+   headset timings. Both checkboxes default to off and the streamer saves them independently.
+2. Connect the headset. If you changed **HMD** during a session, reconnect the headset to
+   apply the change. The **PC** checkbox takes effect immediately.
 3. Start a game and let it run through a complete ten-second window. Open the current game's
    `logs/games/<exe>/<yyyymmdd-hhmmss>.log` and search for `headset ticks (visionos)`.
    The [streamer log writer](https://github.com/jfbobier/AirFrameXR/blob/2.1.1/tools/host/src/logs.rs)
    writes this line only during a game run.
 
-| Streamer Debug | Environment flag at launch | Result on the next compatible connection |
-| --- | --- | --- |
-| On | Any value, including `0` | Detailed |
-| Off | `1` | Detailed |
-| Off | Unset or any other value | Basic |
+| PC | HMD | Local PC debug files | Next compatible headset report |
+| --- | --- | --- | --- |
+| Off | Off | Off | Basic |
+| On | Off | On | Basic |
+| Off | On | Off | Detailed |
+| On | On | On | Detailed |
+
+For automated runs, launch the streamer with `AIRFRAMEXR_HEADSET_TELEMETRY=1` to start with
+**HMD** checked or `0` to start with it unchecked. Otherwise the window uses the saved preference.
+The launch override leaves the saved value alone. You can still change **HMD** in the footer.
 
 The client offers `airframexr_visionos_telemetry` as a JSON Boolean in its capabilities.
 The [streamer](https://github.com/jfbobier/AirFrameXR/blob/2.1.1/alvr/packets/src/visionos.rs)
